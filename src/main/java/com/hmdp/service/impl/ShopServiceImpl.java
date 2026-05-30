@@ -48,7 +48,8 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
      */
     @Override
     public Result queryById(Long id) {
-        Shop shop = cacheClientUtils.queryHandlingBreakdownWithLogicalExpireTime(CACHE_SHOP_KEY, id, Shop.class, this::getById, LOCK_SHOP_KEY, 30L, TimeUnit.MINUTES);
+//        Shop shop = cacheClientUtils.queryHandlingBreakdownWithLogicalExpireTime(CACHE_SHOP_KEY, id, Shop.class, this::getById, LOCK_SHOP_KEY, 30L, TimeUnit.MINUTES);
+        Shop shop = cacheClientUtils.queryHandlingPenetrationAndAvalanche(CACHE_SHOP_KEY, id, Shop.class, this::getById, CACHE_SHOP_TTL, TimeUnit.MINUTES);
         if (shop == null) {
             return Result.fail("店铺不存在");
         }
