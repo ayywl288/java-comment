@@ -21,4 +21,8 @@ public interface IBlogService extends IService<Blog> {
     Result queryById(Long id);
 
     Result top5(Long id);
+
+    Result saveBlog(Blog blog);
+
+    Result queryFollowBlog(Integer offset, Long max);
 }

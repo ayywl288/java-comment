@@ -4,26 +4,29 @@ import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hmdp.dto.Result;
+import com.hmdp.dto.ScrollResult;
 import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.Blog;
+import com.hmdp.entity.Follow;
 import com.hmdp.entity.User;
 import com.hmdp.mapper.BlogMapper;
 import com.hmdp.service.IBlogService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.hmdp.service.IFollowService;
 import com.hmdp.service.IUserService;
 import com.hmdp.utils.SystemConstants;
 import com.hmdp.utils.UserHolder;
 import lombok.AllArgsConstructor;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.stereotype.Service;
 
 import javax.annotation.Resource;
-import java.util.Collections;
-import java.util.List;
-import java.util.Set;
+import java.util.*;
 import java.util.stream.Collectors;
 
 import static com.hmdp.utils.RedisConstants.BLOG_LIKED_KEY;
+import static com.hmdp.utils.RedisConstants.FEED_KEY;
 
 /**
  * <p>
@@ -40,6 +43,8 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     private final IUserService userService;
 
     private final StringRedisTemplate stringRedisTemplate;
+
+    private final IFollowService followService;
 
     @Override
     public Result like(Long id) {
@@ -104,6 +109,68 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
                 .map(user -> BeanUtil.copyProperties(user, UserDTO.class))
                 .collect(Collectors.toList());
         return Result.ok(users);
+    }
+
+    @Override
+    public Result saveBlog(Blog blog) {
+        // 1. 获取登录用户
+        UserDTO user = UserHolder.getUser();
+        blog.setUserId(user.getId());
+        // 2. 保存探店博文
+        boolean isSuccess = save(blog);
+        if (!isSuccess) {
+            return Result.fail("新增笔记失败！");
+        }
+        // 3. 获取粉丝列表
+        List<Follow> follows = followService.query().eq("follow_user_id", user.getId()).list();
+        // 4. 给粉丝的收件箱推送新发博客
+        for (Follow follow : follows) {
+            Long userId = follow.getUserId();
+            stringRedisTemplate.opsForZSet().add(FEED_KEY + userId, blog.getId().toString(), System.currentTimeMillis());
+        }
+        // 5. 返回id
+        return Result.ok(blog.getId());
+    }
+
+    @Override
+    public Result queryFollowBlog(Integer offset, Long max) {
+        // 1. 查询当前用户收件箱
+        Long userId = UserHolder.getUser().getId();
+        Set<ZSetOperations.TypedTuple<String>> typedTuples = stringRedisTemplate.opsForZSet()
+                .reverseRangeByScoreWithScores(FEED_KEY + userId, 0, max, offset, 3);
+        if (typedTuples == null || typedTuples.isEmpty()) {
+            return Result.ok();
+        }
+        // 2. 保存返回信息
+        // 博客id列表
+        List<Long> blogIds = new ArrayList<>(typedTuples.size());
+        // 本次查询最小时间戳
+        Long minTime = 0L;
+        // 最小时间戳出现次数
+        int count = 1;
+        for (ZSetOperations.TypedTuple<String> typedTuple : typedTuples) {
+            blogIds.add(Long.valueOf(Objects.requireNonNull(typedTuple.getValue())));
+            Long time = Objects.requireNonNull(typedTuple.getScore()).longValue();
+            if (time.equals(minTime)) {
+                count++;
+            } else {
+                minTime = time;
+                count = 1;
+            }
+        }
+        // 3. 根据blogIds查询笔记
+        String blogIdsStr = StrUtil.join(",", blogIds);
+        List<Blog> blogs = query().in("id", blogIds).last("ORDER BY FIELD(id," + blogIdsStr + ")").list();
+        for (Blog blog : blogs) {
+            updateIsLiked(blog);
+            queryBlogUser(blog);
+        }
+        // 4. 构造返回结果
+        ScrollResult scrollResult = new ScrollResult();
+        scrollResult.setList(blogs);
+        scrollResult.setMinTime(minTime);
+        scrollResult.setOffset(count);
+        return Result.ok(scrollResult);
     }
 
     private void updateIsLiked(Blog blog) {

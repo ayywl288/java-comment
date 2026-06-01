@@ -10,15 +10,21 @@ import com.hmdp.utils.RedisConstants;
 import lombok.RequiredArgsConstructor;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.geo.Point;
+import org.springframework.data.redis.connection.RedisGeoCommands;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
 import javax.annotation.Resource;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
-import static com.hmdp.utils.RedisConstants.CACHE_SHOP_KEY;
-import static com.hmdp.utils.RedisConstants.CACHE_SHOP_TTL;
+import static com.hmdp.utils.RedisConstants.*;
 
 @SpringBootTest
 class HmDianPingApplicationTests {
@@ -32,7 +38,11 @@ class HmDianPingApplicationTests {
     @Resource
     private GlobalIdGenerator globalIdGenerator;
 
+    @Resource
+    private StringRedisTemplate stringRedisTemplate;
+
     private ExecutorService es = Executors.newFixedThreadPool(500);
+
 
     @Test
     void testUUID() {
@@ -70,5 +80,28 @@ class HmDianPingApplicationTests {
     void testThreadUUID() {
         String uuid = UUID.randomUUID().toString(true);
         System.out.println(uuid);
+    }
+
+    @Test
+    void importGeo2Redis() {
+        // 1. 从DB查询所有商铺数据
+        List<Shop> list = shopService.list();
+        // 2. 根据typeId分组
+        Map<Long, List<Shop>> shopMap = list.stream().collect(Collectors.groupingBy(Shop::getTypeId));
+        // 3. 分批插入Redis
+        for (Map.Entry<Long, List<Shop>> entry : shopMap.entrySet()) {
+            Long typeId = entry.getKey();
+            List<Shop> shops = entry.getValue();
+            // 4. 收集当前类别商户坐标数据
+            List<RedisGeoCommands.GeoLocation<String>> locations = new ArrayList<>(shops.size());
+            for (Shop shop : shops) {
+                locations.add(new RedisGeoCommands.GeoLocation<>(
+                        shop.getId().toString(),
+                        new Point(shop.getX(), shop.getY())
+                ));
+            }
+            // 5. 批量插入Redis
+            stringRedisTemplate.opsForGeo().add(SHOP_GEO_KEY + typeId, locations);
+        }
     }
 }
