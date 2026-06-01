@@ -17,13 +17,17 @@ import com.hmdp.utils.SystemConstants;
 import com.hmdp.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.connection.BitFieldSubCommands;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
 import javax.annotation.Resource;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpSession;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -145,6 +149,49 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
         // 3. 清除当前线程中的用户信息
         UserHolder.removeUser();
         return Result.ok();
+    }
+
+    @Override
+    public Result sign() {
+        // 1. 拼接签到key
+        Long userId = UserHolder.getUser().getId();
+        LocalDateTime now = LocalDateTime.now();
+        String key = USER_SIGN_KEY + userId + ":" + now.format(DateTimeFormatter.ofPattern("yyyyMM"));
+        // 2. 获取当前是本月的第几天
+        int dayOfMonth = now.getDayOfMonth();
+        // 3. 插入Redis的BitMap
+        stringRedisTemplate.opsForValue().setBit(key, dayOfMonth - 1, true);
+        return Result.ok();
+    }
+
+    @Override
+    public Result signCount() {
+        // 1. 拼接签到key
+        Long userId = UserHolder.getUser().getId();
+        LocalDateTime now = LocalDateTime.now();
+        String key = USER_SIGN_KEY + userId + ":" + now.format(DateTimeFormatter.ofPattern("yyyyMM"));
+        // 2. 获取当前是本月的第几天
+        int dayOfMonth = now.getDayOfMonth();
+        // 3. 获取所有签到数据
+        List<Long> result = stringRedisTemplate.opsForValue().bitField(
+                key,
+                BitFieldSubCommands.create()
+                        .get(BitFieldSubCommands.BitFieldType.unsigned(dayOfMonth)).valueAt(0)
+        );
+        if (result == null || result.isEmpty()) {
+            return Result.ok(0);
+        }
+        Long data = result.get(0);
+        if (data == null) {
+            return Result.ok(0);
+        }
+        int count = 0;
+        // 4. 遍历统计
+        while ((data & 1) != 0) {
+            count++;
+            data >>= 1;
+        }
+        return Result.ok(count);
     }
 
     private User createUserWithPhone(String phone) {

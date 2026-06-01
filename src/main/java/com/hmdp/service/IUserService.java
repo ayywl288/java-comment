@@ -42,4 +42,8 @@ public interface IUserService extends IService<User> {
      * @return
      */
     Result logout(HttpServletRequest request);
+
+    Result sign();
+
+    Result signCount();
 }
