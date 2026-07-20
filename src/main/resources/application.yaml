@@ -1,5 +1,5 @@
 server:
-  port: 8081
+  port: 8083
 spring:
   application:
     name: hmdp
@@ -22,6 +22,15 @@ spring:
     default-property-inclusion: non_null # JSON处理时忽略非空字段
 mybatis-plus:
   type-aliases-package: com.hmdp.entity # 别名扫描包
+# ==================== RocketMQ ====================
+rocketmq:
+  name-server: 127.0.0.1:9876
+  producer:
+    group: seckill-order-producer-group
+    # 半消息最大反查次数（半消息未被确认时，Broker 最多回调 checkLocalTransaction 多少次）
+    max-check-times: 15
+    # 发送消息超时时间 ms
+    send-message-timeout: 3000
 logging:
   level:
     com.hmdp: debug

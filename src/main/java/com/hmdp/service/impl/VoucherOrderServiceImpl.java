@@ -1,41 +1,29 @@
 package com.hmdp.service.impl;
 
-import cn.hutool.core.bean.BeanUtil;
-import cn.hutool.core.collection.CollUtil;
+import cn.hutool.json.JSONUtil;
+import com.hmdp.config.RocketMQConfig;
 import com.hmdp.dto.Result;
-import com.hmdp.entity.SeckillVoucher;
+import com.hmdp.dto.SeckillMessageDTO;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.mapper.VoucherOrderMapper;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.utils.GlobalIdGenerator;
-import com.hmdp.utils.SimpleRedisLock;
 import com.hmdp.utils.UserHolder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
-import org.springframework.aop.framework.AopContext;
+
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Lazy;
-import org.springframework.core.io.ClassPathResource;
-import org.springframework.data.redis.connection.stream.*;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.messaging.Message;
+import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-
-import javax.annotation.PostConstruct;
-import java.time.Duration;
-import java.time.LocalDateTime;
-import java.util.Collections;
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
  * <p>
@@ -56,18 +44,9 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private final StringRedisTemplate stringRedisTemplate;
 
     private final RedissonClient redissonClient;
+    private final RocketMQTemplate rocketMQTemplate;
 
-    // 加载lua脚本
-    private final static DefaultRedisScript<Long> SECKILL_VALIDATE_SCRIPT;
-
-    static {
-        SECKILL_VALIDATE_SCRIPT = new DefaultRedisScript<>();
-        SECKILL_VALIDATE_SCRIPT.setLocation(new ClassPathResource("seckill.lua"));
-        SECKILL_VALIDATE_SCRIPT.setResultType(Long.class);
-    }
-
-    private static final ExecutorService SECKILL_ORDER_EXECUTOR = Executors.newSingleThreadExecutor();
-    // 当前线程代理对象
+    // 当前线程代理对象（解决 @Transactional 自调用失效问题）
     private IVoucherOrderService proxy;
 
     // 2. 利用自动注入，配合 @Lazy 延迟加载，把自己的代理类安全地注入给自己
@@ -76,93 +55,39 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         this.proxy = seckillOrderProxy;
     }
 
-    @PostConstruct
-    public void init() {
-        SECKILL_ORDER_EXECUTOR.submit(new VoucherOrderHandler());
-    }
-
-    private class VoucherOrderHandler implements Runnable {
-        String redisMQ = "stream.orders";
-        @Override
-        public void run() {
-            while (true) {
-                try {
-                    // 1. 从消息队列中取出数据 XREADGROUP g1 c1 COUNT 1 BLOCK 2000 STREAMS stream.orders >
-                    List<MapRecord<String, Object, Object>> read = stringRedisTemplate.opsForStream().read(
-                            Consumer.from("g1", "c1"),
-                            StreamReadOptions.empty().count(1).block(Duration.ofSeconds(2L)),
-                            StreamOffset.create(redisMQ, ReadOffset.lastConsumed())
-                    );
-                    // 2. 消息队列为空 继续循环
-                    if (CollUtil.isEmpty(read)) {
-                        continue;
-                    }
-                    // 3. 解析消息队列信息
-                    MapRecord<String, Object, Object> record = read.get(0);
-                    Map<Object, Object> values = record.getValue();
-                    VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(values, new VoucherOrder(), true);
-                    // 4. 下单 存入数据库
-                    handleVoucherOrder(voucherOrder);
-                    // 5. 确认消息处理完毕
-                    stringRedisTemplate.opsForStream().acknowledge(redisMQ, "g1", record.getId());
-                } catch (Exception e) {
-                    // 6. 抛出异常 代表有消息未被处理 存入了PEL
-                    handlePEL();
-                }
-            }
-        }
-
-        private void handlePEL() {
-            while (true) {
-                try {
-                    // 1. 从PEL中取出数据 XREADGROUP g1 c1 COUNT 1 STREAMS stream.orders 0
-                    List<MapRecord<String, Object, Object>> read = stringRedisTemplate.opsForStream().read(
-                            Consumer.from("g1", "c1"),
-                            StreamReadOptions.empty().count(1),
-                            StreamOffset.create(redisMQ, ReadOffset.from("0"))
-                    );
-                    // 2. PEL为空 退出循环
-                    if (CollUtil.isEmpty(read)) {
-                        break;
-                    }
-                    // 3. 解析从PEL取出的信息
-                    MapRecord<String, Object, Object> record = read.get(0);
-                    Map<Object, Object> values = record.getValue();
-                    VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(values, new VoucherOrder(), true);
-                    // 4. 下单 存入数据库
-                    handleVoucherOrder(voucherOrder);
-                    // 5. 确认消息处理完毕
-                    stringRedisTemplate.opsForStream().acknowledge(redisMQ, "g1", record.getId());
-                } catch (Exception e) {
-                    // 6. 抛出异常 代表消息处理失败 继续循环
-                    log.error("PEL消息处理异常！");
-                    try {
-                        Thread.sleep(50);
-                    } catch (InterruptedException ex) {
-                        throw new RuntimeException(ex);
-                    }
-                }
-            }
-        }
-    }
-
     @Override
     public Result seckillVoucher(Long voucherId) {
         Long userId = UserHolder.getUser().getId();
+        // 1. 预生成全局唯一订单 ID（雪花算法）
         Long orderId = globalIdGenerator.nextId("order");
-        // 1. 执行lua脚本 校验用户下单合法性 并将订单信息存入Redis消息队列
-        Long result = stringRedisTemplate.execute(
-                SECKILL_VALIDATE_SCRIPT,
-                Collections.emptyList(),
-                voucherId.toString(), userId.toString(), String.valueOf(orderId)
-        );
-        int r = result.intValue();
-        // 2. 不合法 直接返回
-        if (r != 0) {
-            return Result.fail(r == 1 ? "库存不足！" : "不能重复下单！");
+
+        // 2. 构造事务消息体，设置 Key 便于 RocketMQ 和日志追踪
+        SeckillMessageDTO dto = new SeckillMessageDTO(voucherId, userId, orderId);
+        Message<String> message = MessageBuilder
+                .withPayload(JSONUtil.toJsonStr(dto))
+                .setHeader("KEYS", String.valueOf(orderId))  // 消息 Key = 订单ID，便于消费端幂等
+                .build();
+
+        // 3. 发送事务消息（内部触发：半消息投递 → executeLocalTransaction → COMMIT/ROLLBACK）
+        // 注：Producer Group 已通过 RocketMQConfig 注入，此处只需指定 Topic
+        try {
+            rocketMQTemplate.sendMessageInTransaction(
+                    RocketMQConfig.SECKILL_ORDER_TOPIC,
+                    message,
+                    null
+            );
+        } catch (Exception e) {
+            // RocketMQ 不可达 / 发送超时 / 序列化失败
+            // 此时半消息并未成功投递，Redis 也未操作（TransactionListener 的 Lua 脚本还没跑），
+            // 整个流程相当于什么都没发生 → 安全返回错误给用户
+            log.error("RocketMQ 事务消息发送失败, voucherId={}, userId={}, orderId={}",
+                    voucherId, userId, orderId, e);
+            return Result.fail("系统繁忙，请稍后重试！");
         }
-        proxy = (IVoucherOrderService) AopContext.currentProxy();
-        // 3. 返回订单号
+
+        // 4. 返回订单 ID 给用户
+        // 设计意图：不等消费者写 DB 完成，异步返回，减少用户感知延迟。
+        // 用户在订单列表暂时查不到 → 前端轮询订单状态或通过 WebSocket 推送。
         return Result.ok(orderId);
     }
 
@@ -170,8 +95,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         Long userId = voucherOrder.getUserId();
         RLock lock = redissonClient.getLock("lock:order:" + userId);
         if (!lock.tryLock()) {
-            log.error("获取锁失败！");
-            return;
+            // 获取锁失败说明该用户有订单正在处理中，稍后 RocketMQ 会重新投递
+            throw new RuntimeException("RETRY:获取分布式锁失败，userId=" + userId);
         }
         try {
             proxy.createVoucherOrder(voucherOrder);
@@ -183,23 +108,41 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Transactional(rollbackFor = Exception.class)
     public void createVoucherOrder(VoucherOrder voucherOrder) {
         Long userId = voucherOrder.getUserId();
-        // 一人一单功能
-        int count = query().eq("voucher_id", voucherOrder.getVoucherId()).eq("user_id", userId).count();
+        Long voucherId = voucherOrder.getVoucherId();
+        // 1. 一人一单功能（DB 二次兜底校验）
+        int count = query().eq("voucher_id", voucherId).eq("user_id", userId).count();
         if (count > 0) {
-            log.error("不能重复下单！");
+            // 不可恢复：Lua 脚本已前置校验，DB 兜底拦截重复下单
+            log.warn("用户 {} 重复下单券 {}，订单 {} 已被拦截", userId, voucherId, voucherOrder.getId());
+            throw new RuntimeException("DUPLICATE:用户不能重复下单！");
         }
 
-        // 扣减库存
+        // 2. 扣减库存（乐观锁：WHERE stock > 0）
         boolean success = seckillVoucherService.update()
                 .setSql("stock = stock - 1")
-                .eq("voucher_id", voucherOrder.getVoucherId())
+                .eq("voucher_id", voucherId)
                 .gt("stock", 0)
                 .update();
         if (!success) {
-            log.error("扣减库存失败!");
-            return;
+            // 不可恢复：Redis 与 DB 库存不一致，补偿 Redis
+            compensateRedisStock(voucherId, userId);
+            log.error("券 {} 库存扣减失败，已补偿 Redis 库存并移除用户下单记录", voucherId);
+            throw new RuntimeException("STOCK:库存扣减失败！");
         }
+        // 3. 保存订单
         save(voucherOrder);
+    }
+
+    /**
+     * 补偿 Redis 库存：当 DB 扣减失败时，回滚 Lua 脚本在 Redis 中的操作
+     */
+    private void compensateRedisStock(Long voucherId, Long userId) {
+        try {
+            stringRedisTemplate.opsForValue().increment("seckill:stock:" + voucherId, 1);
+            stringRedisTemplate.opsForSet().remove("seckill:users:" + voucherId, userId.toString());
+        } catch (Exception e) {
+            log.error("补偿 Redis 库存失败，需人工处理：voucherId={}, userId={}", voucherId, userId, e);
+        }
     }
 
     /*// 定义异步执行的任务task

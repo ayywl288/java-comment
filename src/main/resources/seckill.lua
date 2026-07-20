@@ -27,6 +27,5 @@ end
 redis.call('INCRBY', seckillStockKey, -1)
 -- 保存下单用户
 redis.call('SADD', orderedSetKey, userId)
--- 将订单信息存入消息队列
-redis.call('XADD', 'stream.orders', '*', 'userId', userId, 'voucherId', voucherId, 'id', orderId)
+-- 预扣成功，由 Java 层 RocketMQ 事务消息负责将订单信息投递到消费者
 return 0
