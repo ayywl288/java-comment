@@ -1,7 +1,6 @@
 package com.hmdp.config;
 
 import lombok.extern.slf4j.Slf4j;
-import org.apache.rocketmq.client.exception.MQClientException;
 import org.apache.rocketmq.client.producer.TransactionListener;
 import org.apache.rocketmq.client.producer.TransactionMQProducer;
 import org.apache.rocketmq.spring.autoconfigure.RocketMQProperties;
@@ -72,14 +71,13 @@ public class RocketMQConfig {
 
         template.setProducer(producer);
 
-        try {
-            producer.start();
-            log.info("RocketMQ TransactionMQProducer 启动成功, nameServer={}, group={}",
-                    properties.getNameServer(), properties.getProducer().getGroup());
-        } catch (MQClientException e) {
-            log.error("RocketMQ TransactionMQProducer 启动失败", e);
-            throw new RuntimeException("RocketMQ Producer 初始化异常", e);
-        }
+        // 注意：不要手动调用 producer.start()！
+        // RocketMQTemplate 实现了 InitializingBean，Spring 会在 Bean 初始化完成后
+        // 自动调用 afterPropertiesSet() → 内部会 producer.start()
+        // 如果这里手动 start()，afterPropertiesSet() 二次 start 会抛：
+        // MQClientException: The producer service state not OK, maybe started once
+        log.info("RocketMQ TransactionMQProducer 已配置（由 RocketMQTemplate 统一管理生命周期）, nameServer={}, group={}",
+                properties.getNameServer(), properties.getProducer().getGroup());
 
         return template;
     }

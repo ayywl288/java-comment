@@ -13,12 +13,10 @@ import com.hmdp.utils.GlobalIdGenerator;
 import com.hmdp.utils.UserHolder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.rocketmq.client.producer.LocalTransactionState;
+import org.apache.rocketmq.client.producer.TransactionSendResult;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
-import org.redisson.api.RLock;
-import org.redisson.api.RedissonClient;
 
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.context.annotation.Lazy;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.support.MessageBuilder;
@@ -43,17 +41,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private final GlobalIdGenerator globalIdGenerator;
     private final StringRedisTemplate stringRedisTemplate;
 
-    private final RedissonClient redissonClient;
     private final RocketMQTemplate rocketMQTemplate;
-
-    // 当前线程代理对象（解决 @Transactional 自调用失效问题）
-    private IVoucherOrderService proxy;
-
-    // 2. 利用自动注入，配合 @Lazy 延迟加载，把自己的代理类安全地注入给自己
-    @Autowired
-    public void setSeckillOrderProxy(@Lazy IVoucherOrderService seckillOrderProxy) {
-        this.proxy = seckillOrderProxy;
-    }
 
     @Override
     public Result seckillVoucher(Long voucherId) {
@@ -70,8 +58,9 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
         // 3. 发送事务消息（内部触发：半消息投递 → executeLocalTransaction → COMMIT/ROLLBACK）
         // 注：Producer Group 已通过 RocketMQConfig 注入，此处只需指定 Topic
+        TransactionSendResult sendResult;
         try {
-            rocketMQTemplate.sendMessageInTransaction(
+            sendResult = rocketMQTemplate.sendMessageInTransaction(
                     RocketMQConfig.SECKILL_ORDER_TOPIC,
                     message,
                     null
@@ -85,32 +74,28 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             return Result.fail("系统繁忙，请稍后重试！");
         }
 
-        // 4. 返回订单 ID 给用户
-        // 设计意图：不等消费者写 DB 完成，异步返回，减少用户感知延迟。
-        // 用户在订单列表暂时查不到 → 前端轮询订单状态或通过 WebSocket 推送。
+        // 4. 根据本地事务状态返回结果给用户
+        LocalTransactionState state = sendResult.getLocalTransactionState();
+        if (state == LocalTransactionState.ROLLBACK_MESSAGE) {
+            // Lua 脚本返回库存不足(r=1)或重复下单(r=2)，Redis 未操作
+            log.info("秒杀失败（库存不足/重复下单），orderId={}, userId={}, state={}",
+                    orderId, userId, state);
+            return Result.fail("库存不足或不能重复下单！");
+        }
+
+        // COMMIT（抢到）或 UNKNOW（Redis 超时等 Broker 反查裁决）
+        // 两种情况都返回 orderId，UNKNOW 最终由 checkLocalTransaction 兜底
         return Result.ok(orderId);
     }
 
-    private void handleVoucherOrder(VoucherOrder voucherOrder) {
-        Long userId = voucherOrder.getUserId();
-        RLock lock = redissonClient.getLock("lock:order:" + userId);
-        if (!lock.tryLock()) {
-            // 获取锁失败说明该用户有订单正在处理中，稍后 RocketMQ 会重新投递
-            throw new RuntimeException("RETRY:获取分布式锁失败，userId=" + userId);
-        }
-        try {
-            proxy.createVoucherOrder(voucherOrder);
-        } finally {
-            lock.unlock();
-        }
-    }
+
 
     @Transactional(rollbackFor = Exception.class)
     public void createVoucherOrder(VoucherOrder voucherOrder) {
         Long userId = voucherOrder.getUserId();
         Long voucherId = voucherOrder.getVoucherId();
         // 1. 一人一单功能（DB 二次兜底校验）
-        int count = query().eq("voucher_id", voucherId).eq("user_id", userId).count();
+        int count = query().eq("user_id", userId).eq("voucher_id", voucherId).count();
         if (count > 0) {
             // 不可恢复：Lua 脚本已前置校验，DB 兜底拦截重复下单
             log.warn("用户 {} 重复下单券 {}，订单 {} 已被拦截", userId, voucherId, voucherOrder.getId());
@@ -144,107 +129,4 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             log.error("补偿 Redis 库存失败，需人工处理：voucherId={}, userId={}", voucherId, userId, e);
         }
     }
-
-    /*// 定义异步执行的任务task
-    private BlockingQueue<VoucherOrder> seckillOrderTasks = new ArrayBlockingQueue<>(1024 * 1024);
-    private class VoucherOrderHandler implements Runnable {
-        @Override
-        public void run() {
-            while (true) {
-                try {
-                    // 1. 从阻塞队列取出订单
-                    VoucherOrder voucherOrder = seckillOrderTasks.take();
-                    // 2. 下单
-                    handleVoucherOrder(voucherOrder);
-                } catch (InterruptedException e) {
-                    log.error("处理订单异常", e);
-                }
-            }
-        }
-    }*/
-
-    /*@Override
-    public Result seckillVoucher(Long voucherId) {
-        Long userId = UserHolder.getUser().getId();
-        // 1. 执行lua脚本 校验用户下单合法性
-        Long result = stringRedisTemplate.execute(
-                SECKILL_VALIDATE_SCRIPT,
-                Collections.emptyList(),
-                voucherId.toString(), userId.toString()
-        );
-        int r = result.intValue();
-        // 2. 不合法 直接返回
-        if (r != 0) {
-            return Result.fail(r == 1 ? "库存不足！" : "不能重复下单！");
-        }
-        // 3. 创建订单并丢给阻塞队列异步处理
-        Long orderId = globalIdGenerator.nextId("order");
-        VoucherOrder voucherOrder = new VoucherOrder();
-        voucherOrder.setVoucherId(voucherId);
-        voucherOrder.setUserId(userId);
-        voucherOrder.setId(orderId);
-        seckillOrderTasks.add(voucherOrder);
-        proxy = (IVoucherOrderService) AopContext.currentProxy();
-        // 4. 返回订单号
-        return Result.ok(orderId);
-    }*/
-
-    /*@Override
-    public Result seckillVoucher(Long voucherId) {
-        // 通过id查询并判断优惠券时间合法性
-        SeckillVoucher seckillVoucher = seckillVoucherService.getById(voucherId);
-        if (seckillVoucher.getBeginTime().isAfter(LocalDateTime.now())
-                || seckillVoucher.getEndTime().isBefore(LocalDateTime.now())) {
-            return Result.fail("秒杀尚未开始!");
-        }
-
-        // 判断库存
-        if (seckillVoucher.getStock() < 1) {
-            return Result.fail("库存不足!");
-        }
-
-        Long userId = UserHolder.getUser().getId();
-        // synchronized (userId.toString().intern()) {...}
-
-        // 获取锁
-        // SimpleRedisLock lock = new SimpleRedisLock("order:" + userId, stringRedisTemplate);
-        RLock lock = redissonClient.getLock("lock:order:" + userId);
-        if (!lock.tryLock()) {
-            return Result.fail("不能重复下单!");
-        }
-        try {
-            IVoucherOrderService proxy = (IVoucherOrderService) AopContext.currentProxy();
-            return proxy.createVoucherOrder(voucherId);
-        } finally {
-            lock.unlock();
-        }
-    }*/
-
-    /*@Transactional(rollbackFor = Exception.class)
-    public Result createVoucherOrder(Long voucherId) {
-        Long userId = UserHolder.getUser().getId();
-        // 一人一单功能
-        int count = query().eq("voucher_id", voucherId).eq("user_id", userId).count();
-        if (count > 0) {
-            return Result.fail("每人限购一单!");
-        }
-
-        // 扣减库存
-        boolean success = seckillVoucherService.update()
-                .setSql("stock = stock - 1")
-                .eq("voucher_id", voucherId)
-                .gt("stock", 0)
-                .update();
-        if (!success) {
-            return Result.fail("扣减库存失败!");
-        }
-        // 创建订单并保存到数据库
-        VoucherOrder voucherOrder = new VoucherOrder();
-        voucherOrder.setVoucherId(voucherId);
-        voucherOrder.setUserId(userId);
-        Long orderId = globalIdGenerator.nextId("order");
-        voucherOrder.setId(orderId);
-        save(voucherOrder);
-        return Result.ok(orderId);
-    }*/
 }

@@ -214,7 +214,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     @Override
     public Result queryShopByType(Integer typeId, Integer current, Double x, Double y) {
         // 1. 若未传地址参数 直接返回
-        if (x == null || y == null) {
+        if (x != null || y != null) {
             // 根据类型分页查询
             Page<Shop> page = query()
                     .eq("type_id", typeId)

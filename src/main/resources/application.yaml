@@ -31,6 +31,12 @@ rocketmq:
     max-check-times: 15
     # 发送消息超时时间 ms
     send-message-timeout: 3000
+  consumer:
+    # 消费线程池
+    consume-thread-min: 4
+    consume-thread-max: 8
+    # 最大重试次数（触发超过次数后消息进入 DLQ 死信队列）
+    max-reconsume-times: 3
 logging:
   level:
     com.hmdp: debug

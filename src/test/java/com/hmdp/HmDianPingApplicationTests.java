@@ -1,7 +1,9 @@
 package com.hmdp;
 
 import cn.hutool.core.lang.UUID;
+import com.hmdp.entity.SeckillVoucher;
 import com.hmdp.entity.Shop;
+import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IShopService;
 import com.hmdp.service.impl.ShopServiceImpl;
 import com.hmdp.utils.CacheClientUtils;
@@ -40,6 +42,9 @@ class HmDianPingApplicationTests {
 
     @Resource
     private StringRedisTemplate stringRedisTemplate;
+
+    @Resource
+    private ISeckillVoucherService seckillVoucherService;
 
     private ExecutorService es = Executors.newFixedThreadPool(500);
 
@@ -104,4 +109,14 @@ class HmDianPingApplicationTests {
             stringRedisTemplate.opsForGeo().add(SHOP_GEO_KEY + typeId, locations);
         }
     }
+    @Test
+    public void seckillImport() {
+        seckillVoucherService.list().forEach(
+                seckillVoucher -> {
+                    stringRedisTemplate.opsForValue()
+                            .set("seckill:stock:" + seckillVoucher.getVoucherId(), seckillVoucher.getStock().toString());
+                }
+        );
+    }
+
 }
