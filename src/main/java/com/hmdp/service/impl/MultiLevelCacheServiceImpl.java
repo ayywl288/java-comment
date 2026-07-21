@@ -2,6 +2,7 @@ package com.hmdp.service.impl;
 
 import cn.hutool.core.util.RandomUtil;
 import cn.hutool.core.util.StrUtil;
+import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.hmdp.service.IMultiLevelCacheService;
@@ -61,7 +62,7 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
      */
     private static final String NULL_SENTINEL_REDIS = "\0NULL\0";
 
-    // ==================== 读链路 ====================
+    // ==================== 读链路：单实体（Class<T>） ====================
 
     @Override
     public <T> T queryWithMultiLevelCache(
@@ -74,9 +75,7 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
         String redisKey = buildRedisKey(cacheType, id);
         Cache<String, Object> localCache = selectLocalCache(cacheType);
 
-        // ──────────────────────────────────────────
-        // 第一步：查 L1（Caffeine 本地缓存）
-        // ──────────────────────────────────────────
+        // ── L1: Caffeine ──
         Object l1Value = localCache.getIfPresent(redisKey);
         if (l1Value != null) {
             if (l1Value == NULL_SENTINEL) {
@@ -87,106 +86,50 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
             return cast(l1Value, type);
         }
 
-        // ──────────────────────────────────────────
-        // 第二步：查 L2（Redis 分布式缓存）
-        // ──────────────────────────────────────────
-        String redisJson = stringRedisTemplate.opsForValue().get(redisKey);
-        if (StrUtil.isNotBlank(redisJson)) {
-            // Redis 命中 → 反序列化 → 写入 L1 → 返回
-            try {
-                T value = objectMapper.readValue(redisJson, type);
-                localCache.put(redisKey, value);
-                log.debug("L2 命中 → 回填 L1, key={}, type={}", redisKey, cacheType);
-                return value;
-            } catch (Exception e) {
-                // JSON 反序列化异常 —— 可能数据损坏，删除 Redis 脏数据后降级查 DB
-                log.error("L2 JSON 反序列化失败，删除脏缓存后降级查 DB, key={}", redisKey, e);
-                stringRedisTemplate.delete(redisKey);
-            }
+        // ── L2: Redis + 反序列化 + 回填 L1 ──
+        T redisValue = queryFromRedis(redisKey, type, localCache);
+        if (redisValue != null) {
+            return redisValue;
         }
 
-        // Redis 返回空串 → 空值哨兵 → 返回 null（防穿透）
-        if (NULL_SENTINEL_REDIS.equals(redisJson)) {
-            nullValueCache.put(redisKey, NULL_SENTINEL);
-            log.debug("L2 命中空值哨兵, key={}", redisKey);
-            return null;
-        }
+        // ── L3: DB + 防击穿锁 ──
+        return queryFromDbWithLock(redisKey, id, type, dbFallback, localCache, redisTtlSeconds);
+    }
 
-        // ──────────────────────────────────────────
-        // 第三步：L1 + L2 均未命中 → 查 DB（防击穿）
-        // ──────────────────────────────────────────
-        String lockKey = LOCK_CACHE_RECONSTRUCT_KEY + redisKey;
-        RLock lock = redissonClient.getLock(lockKey);
-        T dbValue;
+    // ==================== 读链路：泛型集合（JavaType） ====================
 
-        try {
-            // 尝试获取分布式锁
-            // waitTime=1s：最多等 1 秒，超过则放弃等待、休眠重试
-            // 不传 leaseTime → Redisson 看门狗自动续期（默认 30s 锁，每 10s 续一次）
-            // 避免 DB 慢查询 > 固定 leaseTime 导致的"幽灵锁释放 → 多线程击穿 DB"
-            if (!lock.tryLock(1, TimeUnit.SECONDS)) {
-                // 获取锁失败 → 其他线程正在重建缓存 → 短暂休眠后递归重试
-                log.debug("获取重建锁失败，休眠重试, key={}", redisKey);
-                Thread.sleep(50);
-                return queryWithMultiLevelCache(cacheType, id, type, dbFallback, redisTtlSeconds);
-            }
+    @Override
+    public <T> T queryCollectionWithMultiLevelCache(
+            String cacheType,
+            Long id,
+            JavaType javaType,
+            Function<Long, T> dbFallback,
+            long redisTtlSeconds) {
 
-            // 获取锁成功 → Double Check（可能其他线程已完成重建）
-            redisJson = stringRedisTemplate.opsForValue().get(redisKey);
-            if (StrUtil.isNotBlank(redisJson)) {
-                try {
-                    T value = objectMapper.readValue(redisJson, type);
-                    localCache.put(redisKey, value);
-                    log.debug("DoubleCheck L2 已存在，无需重建, key={}", redisKey);
-                    return value;
-                } catch (Exception e) {
-                    log.error("DoubleCheck JSON 反序列化失败, key={}", redisKey, e);
-                    stringRedisTemplate.delete(redisKey);
-                }
-            }
+        String redisKey = buildRedisKey(cacheType, id);
+        Cache<String, Object> localCache = selectLocalCache(cacheType);
 
-            // ──────────────────────────────────────────
-            // 第四步：查 DB 并回写双层缓存
-            // ──────────────────────────────────────────
-            dbValue = dbFallback.apply(id);
-
-            if (dbValue == null) {
-                // DB 中不存在 → 写入空值哨兵（防穿透）
-                nullValueCache.put(redisKey, NULL_SENTINEL);
-                stringRedisTemplate.opsForValue().set(
-                        redisKey,
-                        NULL_SENTINEL_REDIS,
-                        CACHE_NULL_REDIS_TTL + RandomUtil.randomLong(10),
-                        TimeUnit.SECONDS
-                );
-                log.debug("DB 不存在 → 写入空值哨兵, key={}", redisKey);
+        // ── L1: Caffeine ──
+        Object l1Value = localCache.getIfPresent(redisKey);
+        if (l1Value != null) {
+            if (l1Value == NULL_SENTINEL) {
+                log.debug("L1 命中空值哨兵, key={}", redisKey);
                 return null;
             }
-
-            // DB 存在 → 序列化写入 Redis（L2）+ Caffeine（L1）
-            String jsonToCache = objectMapper.writeValueAsString(dbValue);
-            long ttlWithJitter = redisTtlSeconds + RandomUtil.randomLong(redisTtlSeconds / 5);
-            stringRedisTemplate.opsForValue().set(redisKey, jsonToCache, ttlWithJitter, TimeUnit.SECONDS);
-            localCache.put(redisKey, dbValue);
-            log.info("缓存重建完成, key={}, redisTtl={}s", redisKey, ttlWithJitter);
-
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.error("缓存重建被中断, key={}", redisKey, e);
-            // 中断时降级：尝试直接查 DB
-            return dbFallback.apply(id);
-        } catch (Exception e) {
-            log.error("缓存重建异常, key={}", redisKey, e);
-            // 其他异常：降级直接查 DB
-            return dbFallback.apply(id);
-        } finally {
-            // 无论如何释放锁
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
-            }
+            log.debug("L1 命中(集合), key={}, type={}", redisKey, cacheType);
+            @SuppressWarnings("unchecked")
+            T result = (T) l1Value;
+            return result;
         }
 
-        return dbValue;
+        // ── L2: Redis ──
+        T redisValue = queryCollectionFromRedis(redisKey, javaType, localCache);
+        if (redisValue != null) {
+            return redisValue;
+        }
+
+        // ── L3: DB ──
+        return queryCollectionFromDbWithLock(redisKey, id, javaType, dbFallback, localCache, redisTtlSeconds);
     }
 
     // ==================== 写链路（缓存失效） ====================
@@ -196,7 +139,6 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
         Cache<String, Object> localCache = selectLocalCache(cacheType);
         if (localCache != null) {
             localCache.invalidate(key);
-            // 同时清理空值缓存
             nullValueCache.invalidate(key);
             log.info("L1 本地缓存已失效, cacheType={}, key={}", cacheType, key);
         }
@@ -206,6 +148,190 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
     public void evictRedisCache(String key) {
         stringRedisTemplate.delete(key);
         log.info("L2 Redis 缓存已删除, key={}", key);
+    }
+
+    // ==================== L2 Redis 查询（单实体） ====================
+
+    /**
+     * 查询 Redis + 反序列化 + 回填 Caffeine，空哨兵也处理
+     *
+     * @return 非 null 表示命中（包括空值哨兵）；null 表示 Miss，需降级查 DB
+     */
+    private <T> T queryFromRedis(String redisKey, Class<T> type, Cache<String, Object> localCache) {
+        String redisJson = stringRedisTemplate.opsForValue().get(redisKey);
+
+        // Redis 命中正常数据
+        if (StrUtil.isNotBlank(redisJson)) {
+            try {
+                T value = objectMapper.readValue(redisJson, type);
+                localCache.put(redisKey, value);
+                log.debug("L2 命中 → 回填 L1, key={}", redisKey);
+                return value;
+            } catch (Exception e) {
+                log.error("L2 JSON 反序列化失败，删除脏缓存, key={}", redisKey, e);
+                stringRedisTemplate.delete(redisKey);
+                return null;  // 降级查 DB
+            }
+        }
+
+        // Redis 命中空值哨兵
+        if (NULL_SENTINEL_REDIS.equals(redisJson)) {
+            localCache.put(redisKey, NULL_SENTINEL);
+            log.debug("L2 命中空值哨兵, key={}", redisKey);
+            return null;  // 注意：这里返回 null 表示"已知不存在"，调用方区分 null vs Miss
+        }
+
+        return null;  // Redis Miss
+    }
+
+    // ==================== L2 Redis 查询（泛型集合） ====================
+
+    private <T> T queryCollectionFromRedis(String redisKey, JavaType javaType, Cache<String, Object> localCache) {
+        String redisJson = stringRedisTemplate.opsForValue().get(redisKey);
+
+        if (StrUtil.isNotBlank(redisJson)) {
+            try {
+                T value = objectMapper.readValue(redisJson, javaType);
+                localCache.put(redisKey, value);
+                log.debug("L2 命中(集合) → 回填 L1, key={}", redisKey);
+                return value;
+            } catch (Exception e) {
+                log.error("L2 集合 JSON 反序列化失败，删除脏缓存, key={}", redisKey, e);
+                stringRedisTemplate.delete(redisKey);
+                return null;
+            }
+        }
+
+        if (NULL_SENTINEL_REDIS.equals(redisJson)) {
+            localCache.put(redisKey, NULL_SENTINEL);
+            log.debug("L2 命中空值哨兵(集合), key={}", redisKey);
+            return null;
+        }
+
+        return null;
+    }
+
+    // ==================== L3 DB 查询 + 防击穿锁（单实体） ====================
+
+    private <T> T queryFromDbWithLock(
+            String redisKey, Long id, Class<T> type,
+            Function<Long, T> dbFallback,
+            Cache<String, Object> localCache, long redisTtlSeconds) {
+
+        String lockKey = LOCK_CACHE_RECONSTRUCT_KEY + redisKey;
+        RLock lock = redissonClient.getLock(lockKey);
+
+        try {
+            // waitTime=1s，不传 leaseTime → 看门狗自动续期
+            if (!lock.tryLock(1, TimeUnit.SECONDS)) {
+                log.debug("获取重建锁失败，休眠重试, key={}", redisKey);
+                Thread.sleep(50);
+                return queryWithMultiLevelCache(
+                        extractCacheTypeFromKey(redisKey), id, type, dbFallback, redisTtlSeconds);
+            }
+
+            // ── Double Check ──
+            T redisValue = queryFromRedis(redisKey, type, localCache);
+            if (redisValue != null) {
+                return redisValue;
+            }
+
+            // ── 查 DB ──
+            T dbValue = dbFallback.apply(id);
+
+            if (dbValue == null) {
+                cacheNullSentinel(redisKey, localCache);
+                return null;
+            }
+
+            cacheRealData(redisKey, dbValue, localCache, redisTtlSeconds);
+            return dbValue;
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.error("缓存重建被中断, key={}", redisKey, e);
+            return dbFallback.apply(id);
+        } catch (Exception e) {
+            log.error("缓存重建异常, key={}", redisKey, e);
+            return dbFallback.apply(id);
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    // ==================== L3 DB 查询 + 防击穿锁（泛型集合） ====================
+
+    private <T> T queryCollectionFromDbWithLock(
+            String redisKey, Long id, JavaType javaType,
+            Function<Long, T> dbFallback,
+            Cache<String, Object> localCache, long redisTtlSeconds) {
+
+        String lockKey = LOCK_CACHE_RECONSTRUCT_KEY + redisKey;
+        RLock lock = redissonClient.getLock(lockKey);
+
+        try {
+            if (!lock.tryLock(1, TimeUnit.SECONDS)) {
+                log.debug("获取重建锁失败(集合)，休眠重试, key={}", redisKey);
+                Thread.sleep(50);
+                return queryCollectionWithMultiLevelCache(
+                        extractCacheTypeFromKey(redisKey), id, javaType, dbFallback, redisTtlSeconds);
+            }
+
+            // ── Double Check ──
+            T redisValue = queryCollectionFromRedis(redisKey, javaType, localCache);
+            if (redisValue != null) {
+                return redisValue;
+            }
+
+            // ── 查 DB ──
+            T dbValue = dbFallback.apply(id);
+
+            if (dbValue == null) {
+                cacheNullSentinel(redisKey, localCache);
+                return null;
+            }
+
+            cacheRealData(redisKey, dbValue, localCache, redisTtlSeconds);
+            return dbValue;
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.error("缓存重建被中断(集合), key={}", redisKey, e);
+            return dbFallback.apply(id);
+        } catch (Exception e) {
+            log.error("缓存重建异常(集合), key={}", redisKey, e);
+            return dbFallback.apply(id);
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    // ==================== 缓存写入工具方法 ====================
+
+    private void cacheNullSentinel(String redisKey, Cache<String, Object> localCache) {
+        localCache.put(redisKey, NULL_SENTINEL);
+        stringRedisTemplate.opsForValue().set(
+                redisKey, NULL_SENTINEL_REDIS,
+                CACHE_NULL_REDIS_TTL + RandomUtil.randomLong(10),
+                TimeUnit.SECONDS);
+        log.debug("DB 不存在 → 写入空值哨兵, key={}", redisKey);
+    }
+
+    private void cacheRealData(String redisKey, Object dbValue,
+                               Cache<String, Object> localCache, long redisTtlSeconds) {
+        try {
+            String jsonToCache = objectMapper.writeValueAsString(dbValue);
+            long ttlWithJitter = redisTtlSeconds + RandomUtil.randomLong(redisTtlSeconds / 5);
+            stringRedisTemplate.opsForValue().set(redisKey, jsonToCache, ttlWithJitter, TimeUnit.SECONDS);
+            localCache.put(redisKey, dbValue);
+            log.info("缓存重建完成, key={}, redisTtl={}s", redisKey, ttlWithJitter);
+        } catch (Exception e) {
+            log.error("缓存序列化写入失败, key={}", redisKey, e);
+        }
     }
 
     // ==================== 内部工具方法 ====================
@@ -218,9 +344,10 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
             case "shop":
                 return shopCache;
             case "voucher":
+            case "voucher_shop":
                 return voucherCache;
             default:
-                log.warn("未知缓存类型, cacheType={}, 降级使用 shopCache", cacheType);
+                log.warn("未知缓存类型 cacheType={}, 降级使用 shopCache", cacheType);
                 return shopCache;
         }
     }
@@ -234,9 +361,21 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
                 return RedisConstants.CACHE_SHOP_KEY + id;
             case "voucher":
                 return RedisConstants.CACHE_VOUCHER_KEY + id;
+            case "voucher_shop":
+                return RedisConstants.CACHE_VOUCHER_KEY + "shop:" + id;
             default:
                 return "cache:" + cacheType + ":" + id;
         }
+    }
+
+    /**
+     * 从 Redis key 反推 cacheType（用于递归调用时重建参数）
+     */
+    private String extractCacheTypeFromKey(String redisKey) {
+        if (redisKey.startsWith(CACHE_SHOP_KEY)) return "shop";
+        if (redisKey.contains("shop:")) return "voucher_shop";
+        if (redisKey.startsWith(CACHE_VOUCHER_KEY)) return "voucher";
+        return "shop";
     }
 
     /**
