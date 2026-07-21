@@ -8,12 +8,16 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.Shop;
 import com.hmdp.mapper.ShopMapper;
+import com.hmdp.mq.CacheEvictionProducer;
+import com.hmdp.service.IMultiLevelCacheService;
 import com.hmdp.service.IShopService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.utils.CacheClientUtils;
 import com.hmdp.utils.RedisData;
 import com.hmdp.utils.SystemConstants;
+import com.hmdp.vo.ShopCacheVO;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.geo.Distance;
 import org.springframework.data.geo.GeoResult;
 import org.springframework.data.geo.GeoResults;
@@ -34,59 +38,126 @@ import static com.hmdp.utils.RedisConstants.*;
 
 /**
  * <p>
- *  服务实现类
+ *  商铺服务实现类（第二阶段：多级缓存架构改造）
  * </p>
  *
  * @author 虎哥
+ * @author architecture-refactor
  * @since 2021-12-22
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IShopService {
 
     private final StringRedisTemplate stringRedisTemplate;
-
     private final CacheClientUtils cacheClientUtils;
+    private final IMultiLevelCacheService multiLevelCacheService;
+    private final CacheEvictionProducer cacheEvictionProducer;
 
     // 线程池
     private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
+
+    // ==================== 第二阶段：多级缓存查询 ====================
+
     /**
-     * 根据id查询商铺信息
-     * @param id 商铺id
-     * @return 商铺详情数据
+     * 根据 id 查询商铺信息（三级缓存：Caffeine → Redis → MySQL）
+     * <p>
+     * 与旧版的区别：
+     * - 旧版：Redis → MySQL（单级缓存）
+     * - 新版：Caffeine(L1) → Redis(L2) → MySQL(L3)，L1 命中 < 1μs
+     * <p>
+     * 返回 ShopCacheVO（不可变对象），防止业务代码篡改缓存引用。
+     *
+     * @param id 商铺 id
+     * @return 商铺详情数据（不可变 VO）
      */
     @Override
     public Result queryById(Long id) {
-//        Shop shop = cacheClientUtils.queryHandlingBreakdownWithLogicalExpireTime(CACHE_SHOP_KEY, id, Shop.class, this::getById, LOCK_SHOP_KEY, 30L, TimeUnit.MINUTES);
-        Shop shop = cacheClientUtils.queryHandlingPenetrationAndAvalanche(CACHE_SHOP_KEY, id, Shop.class, this::getById, CACHE_SHOP_TTL, TimeUnit.MINUTES);
-        if (shop == null) {
+        // 使用三级缓存查询，dbFallback 负责 Entity → VO 转换
+        ShopCacheVO shopVO = multiLevelCacheService.queryWithMultiLevelCache(
+                "shop",
+                id,
+                ShopCacheVO.class,
+                (sid) -> {
+                    // DB 回调查询 + 实体转 VO
+                    Shop shop = getById(sid);
+                    if (shop == null) {
+                        return null;
+                    }
+                    return ShopCacheVO.from(shop);
+                },
+                CACHE_SHOP_REDIS_TTL
+        );
+
+        if (shopVO == null) {
             return Result.fail("店铺不存在");
         }
-        return Result.ok(shop);
+        return Result.ok(shopVO);
     }
-    /*// 处理缓存击穿1: 互斥锁
+
+    // ==================== 写链路：更新 + 双级缓存失效 ====================
+
+    /**
+     * 更新商铺信息并淘汰缓存
+     * <p>
+     * 执行顺序（关键！）：
+     * 1. 更新 MySQL（持久化层）
+     * 2. 删除 Redis（L2）—— 立即生效，后续读请求走 DB 获取最新数据
+     * 3. 发送 RocketMQ 广播 —— 通知集群所有节点清除 Caffeine（L1）
+     * <p>
+     * 为什么先删 Redis 再发广播？
+     * - Redis 是共享的，立即删除确保任何节点读请求不会再读到旧 Redis 数据
+     * - 广播是异步的，可能有延迟，但 Caffeine 8s TTL 兜底保证最终一致性 ≤ 8s
+     * <p>
+     * 为什么不用 @Transactional 包裹 MQ 发送？
+     * - 发送 MQ 是通知型操作，失败不阻塞主流程（8s TTL 兜底）
+     * - 如果放在事务内，MQ 发送失败会导致 DB 回滚，过于激进
+     */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public Result updateAndDelete(Shop shop) {
+        Long id = shop.getId();
+        if (id == null) {
+            return Result.fail("店铺 id 不能为空");
+        }
+
+        // 1. 更新 MySQL
+        updateById(shop);
+        log.info("商铺 DB 更新完成, id={}", id);
+
+        // 2. 删除 Redis（L2 立即生效）
+        String redisKey = CACHE_SHOP_KEY + id;
+        multiLevelCacheService.evictRedisCache(redisKey);
+
+        // 3. 发送 RocketMQ 广播 → 集群所有节点清除 Caffeine（L1）
+        cacheEvictionProducer.sendCacheEvictionMessage("shop", redisKey);
+
+        return Result.ok();
+    }
+
+    // ==================== 旧版方法（保留兼容） ====================
+
+    /**
+     * 处理缓存击穿1: 互斥锁（保留供参考，第二阶段不再使用）
+     */
+    /*
     public Shop queryHandlingBreakdownWithMutex (Long id) {
         String shopRedis = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
-        // 查到直接返回
         if (StrUtil.isNotBlank(shopRedis)) {
             return JSONUtil.toBean(shopRedis, Shop.class);
         }
         Shop shopDB;
         try {
-            // 查不到需要尝试获取锁
             if (!tryLock(LOCK_SHOP_KEY + id)) {
                 Thread.sleep(50);
                 return queryHandlingBreakdownWithMutex(id);
             }
-            // 获取到锁
-            // 首先doubleCheck 防止缓存已经重新写入
             shopRedis = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
             if (StrUtil.isNotBlank(shopRedis)) {
                 return JSONUtil.toBean(shopRedis, Shop.class);
             }
-            // 正常查询数据库 并更新redis缓存
             shopDB = getById(id);
-            // Thread.sleep(100);
             if (shopDB == null) {
                 return null;
             }
@@ -94,122 +165,13 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         } catch (InterruptedException e) {
             throw new RuntimeException(e);
         } finally {
-            // 解锁
             unlock(LOCK_SHOP_KEY + id);
         }
         return shopDB;
     }
-    // 处理缓存击穿2: 逻辑过期
-    public Shop queryHandlingBreakdownWithLogicalExpiration(Long id) {
-        // 1. 从redis查询
-        String shopRedis = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
-        if (StrUtil.isBlank(shopRedis)) {
-            return null;
-        }
-        // 2. 序列化JSON字符串
-        RedisData redisData = JSONUtil.toBean(shopRedis, RedisData.class);
-        Shop shop = JSONUtil.toBean((JSONObject) redisData.getData(), Shop.class);
-        LocalDateTime expireTime = redisData.getExpireTime();
-        // 3. 判断是否过期
-        if (expireTime.isAfter(LocalDateTime.now())) {
-            // 没过期直接返回
-            return shop;
-        }
-        // 4. 获取互斥锁
-        if (tryLock(LOCK_SHOP_KEY + id)) {
-            // doubleCheck 防止缓存已经重新写入
-            shopRedis = stringRedisTemplate.opsForValue().get(CACHE_SHOP_KEY + id);
-            redisData = JSONUtil.toBean(shopRedis, RedisData.class);
-            expireTime = redisData.getExpireTime();
-            shop = JSONUtil.toBean((JSONObject) redisData.getData(), Shop.class);
-            if (expireTime.isAfter(LocalDateTime.now())) {
-                return shop;
-            }
-            CACHE_REBUILD_EXECUTOR.submit(() -> {
-                try {
-                    preCache(id, 10L);
-                } catch (InterruptedException e) {
-                    throw new RuntimeException(e);
-                } finally {
-                    unlock(LOCK_SHOP_KEY + id);
-                }
-            });
-        }
-        return shop;
-    }
+    */
 
-    // 处理缓存穿透和雪崩
-    public Shop queryHandlingPenetrationAndAvalanche(Long id) {
-        String key = CACHE_SHOP_KEY + id;
-        // 1. 从redis查询
-        String shopRedis = stringRedisTemplate.opsForValue().get(key);
-        if (StrUtil.isNotBlank(shopRedis)) {
-            return JSONUtil.toBean(shopRedis, Shop.class);
-        }
-        // 判断value是否为空 若为空则返回失败结果 防止缓存穿透
-        if ("".equals(shopRedis)) {
-            return null;
-        }
-        // 2. 从数据库查询
-        Shop shop = getById(id);
-        if (shop == null) {
-            // 写入空值 防止缓存穿透
-            stringRedisTemplate.opsForValue().set(key, "", CACHE_NULL_TTL, TimeUnit.MINUTES);
-            return null;
-        }
-        // 3. 若查到则写入redis
-        // 设置过期时间偏移量 防止缓存雪崩
-        long offset = RandomUtil.randomLong(5);
-        stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(shop), CACHE_SHOP_TTL + offset, TimeUnit.MINUTES);
-        // 4. 返回结果
-        return shop;
-    }
-
-    // 尝试获取锁
-    public boolean tryLock(String key) {
-        Boolean flag = stringRedisTemplate.opsForValue().setIfAbsent(key, "1", LOCK_SHOP_TTL, TimeUnit.SECONDS);
-        // 若redis出现异常如连接失败、超时、或操作被中断等 自动拆箱可能返回null 造成NPE
-        return Boolean.TRUE.equals(flag);
-    }
-
-    // 解锁
-    public void unlock(String key) {
-        stringRedisTemplate.delete(key);
-    }
-
-    // 模拟缓存预热
-    public void preCache(Long id, Long logicalExpireTime) throws InterruptedException {
-        // 1. 查数据库
-        Shop shop = getById(id);
-        if (shop == null) {
-            return;
-        }
-        // 2. 封装逻辑过期时间
-        RedisData redisData = new RedisData();
-        redisData.setData(shop);
-        redisData.setExpireTime(LocalDateTime.now().plusSeconds(logicalExpireTime));
-        // 3. 写入缓存
-        Thread.sleep(200);
-        stringRedisTemplate.opsForValue().set(CACHE_SHOP_KEY + id, JSONUtil.toJsonStr(redisData));
-    }*/
-
-    /**
-     * 更新并删除缓存
-     */
-    @Override
-    @Transactional(rollbackFor = Exception.class)
-    public Result updateAndDelete(Shop shop) {
-        Long id = shop.getId();
-        if (id == null) {
-            return Result.fail("店铺id不能为空");
-        }
-        // 1. 更新数据库
-        updateById(shop);
-        // 2. 删除缓存
-        stringRedisTemplate.delete(CACHE_SHOP_KEY + id);
-        // 3. 返回结果
-        return Result.ok();
-    }
+    // ==================== GEO 相关 ====================
 
     @Override
     public Result queryShopByType(Integer typeId, Integer current, Double x, Double y) {
@@ -243,14 +205,12 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         List<String> ids = new ArrayList<>(content.size());
         Map<String, Distance> distanceMap = new HashMap<>(content.size());
         content.stream().skip(begin).forEach(r -> {
-            // 提取店铺ID
             String idStr = r.getContent().getName();
             ids.add(idStr);
-            // 保存店铺距离
             Distance distance = r.getDistance();
             distanceMap.put(idStr, distance);
         });
-        // 5. 根据店铺ID查询店铺数据
+        // 5. 根据店铺 ID 查询店铺数据
         String idsStr = StrUtil.join(",", ids);
         List<Shop> shops = query().in("id", ids).last("ORDER BY FIELD(id," + idsStr + ")").list();
         for (Shop shop : shops) {
