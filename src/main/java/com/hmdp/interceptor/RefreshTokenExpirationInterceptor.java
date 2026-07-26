@@ -39,8 +39,6 @@ public class RefreshTokenExpirationInterceptor implements HandlerInterceptor {
         UserHolder.saveUser(userDTO);
         // 5. 刷新用户登录凭证的过期时间
         stringRedisTemplate.expire(LOGIN_USER_KEY + token, LOGIN_USER_TTL, TimeUnit.MINUTES);
-        // 6. 保存用户信息到session
-        request.getSession().setAttribute("user", userDTO);
         return true;
     }
 
