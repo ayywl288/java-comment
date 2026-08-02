@@ -5,6 +5,8 @@ import com.hmdp.mapper.VoucherOrderMapper;
 import com.hmdp.utils.RedisConstants;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -15,6 +17,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 秒杀事务流水对账任务（ZSET 时间索引 + 滑动窗口版）
@@ -55,6 +58,9 @@ public class SeckillReconciliationJob {
 
     private final StringRedisTemplate stringRedisTemplate;
     private final VoucherOrderMapper voucherOrderMapper;
+    private final RedissonClient redissonClient;
+
+    private static final String LOCK_KEY_PREFIX = "lock:order:";
 
     /**
      * 对账补偿 Lua 脚本
@@ -144,23 +150,49 @@ public class SeckillReconciliationJob {
                     log.error("对账异常：orderId={} Redis已扣库存但MySQL无订单，执行补偿, voucherId={}, userId={}",
                             orderId, voucherId, userId);
 
-                    // 执行补偿 Lua（原子操作：INCRBY stock + SREM users + HSET CANCELLED + ZREM zset）
-                    List<String> keys = Arrays.asList(
-                            RedisConstants.SECKILL_STOCK_KEY + voucherId,   // KEYS[1]
-                            RedisConstants.SECKILL_USERS_KEY + voucherId,   // KEYS[2]
-                            RedisConstants.SECKILL_TX_KEY + orderIdStr,     // KEYS[3]
-                            RedisConstants.SECKILL_TX_ZSET_KEY              // KEYS[4]
-                    );
+                    // 获取用户级分布式锁，与 Consumer 互斥，防止 TOCTOU 竞态
+                    RLock userLock = redissonClient.getLock(LOCK_KEY_PREFIX + userId);
+                    boolean lockAcquired = false;
+                    try {
+                        lockAcquired = userLock.tryLock(3, TimeUnit.SECONDS);
+                        if (!lockAcquired) {
+                            log.warn("对账补偿获取用户锁失败，跳过本单下次重试, orderId={}, userId={}", orderId, userId);
+                            continue;
+                        }
 
-                    stringRedisTemplate.execute(
-                            COMPENSATE_SCRIPT,
-                            keys,
-                            userId,      // ARGV[1]
-                            orderIdStr   // ARGV[2]
-                    );
+                        // Double Check：持有锁后再次确认 MySQL 是否已落库
+                        VoucherOrder doubleCheck = voucherOrderMapper.selectById(orderId);
+                        if (doubleCheck != null) {
+                            // Consumer 在锁竞争期间已完成落库 → 仅清理 ZSET 索引
+                            stringRedisTemplate.opsForZSet()
+                                    .remove(RedisConstants.SECKILL_TX_ZSET_KEY, orderIdStr);
+                            log.info("对账 Double Check：orderId={} 已落库（Consumer 抢先完成），跳过补偿", orderId);
+                            continue;
+                        }
 
-                    lostCount++;
-                    log.info("补偿完成：orderId={} 已回滚 Redis 库存并标记 CANCELLED", orderId);
+                        // 执行补偿 Lua（原子操作：INCRBY stock + SREM users + HSET CANCELLED + ZREM zset）
+                        List<String> keys = Arrays.asList(
+                                RedisConstants.SECKILL_STOCK_KEY + voucherId,   // KEYS[1]
+                                RedisConstants.SECKILL_USERS_KEY + voucherId,   // KEYS[2]
+                                RedisConstants.SECKILL_TX_KEY + orderIdStr,     // KEYS[3]
+                                RedisConstants.SECKILL_TX_ZSET_KEY              // KEYS[4]
+                        );
+
+                        stringRedisTemplate.execute(
+                                COMPENSATE_SCRIPT,
+                                keys,
+                                userId,      // ARGV[1]
+                                orderIdStr   // ARGV[2]
+                        );
+
+                        lostCount++;
+                        log.info("补偿完成：orderId={} 已回滚 Redis 库存并标记 CANCELLED", orderId);
+
+                    } finally {
+                        if (lockAcquired && userLock.isHeldByCurrentThread()) {
+                            userLock.unlock();
+                        }
+                    }
 
                 } catch (Exception e) {
                     log.error("对账任务处理单条异常, orderId={}", orderIdStr, e);

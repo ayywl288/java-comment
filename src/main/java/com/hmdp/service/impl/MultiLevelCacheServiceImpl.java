@@ -160,6 +160,14 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
     private <T> T queryFromRedis(String redisKey, Class<T> type, Cache<String, Object> localCache) {
         String redisJson = stringRedisTemplate.opsForValue().get(redisKey);
 
+        // Redis 命中空值哨兵（必须在 isNotBlank 之前检查！
+        // "\0NULL\0" 中 NUL 不是空白符，isNotBlank 会返回 true，导致哨兵误入 JSON 反序列化分支）
+        if (NULL_SENTINEL_REDIS.equals(redisJson)) {
+            localCache.put(redisKey, NULL_SENTINEL);
+            log.debug("L2 命中空值哨兵, key={}", redisKey);
+            return null;
+        }
+
         // Redis 命中正常数据
         if (StrUtil.isNotBlank(redisJson)) {
             try {
@@ -174,13 +182,6 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
             }
         }
 
-        // Redis 命中空值哨兵
-        if (NULL_SENTINEL_REDIS.equals(redisJson)) {
-            localCache.put(redisKey, NULL_SENTINEL);
-            log.debug("L2 命中空值哨兵, key={}", redisKey);
-            return null;  // 注意：这里返回 null 表示"已知不存在"，调用方区分 null vs Miss
-        }
-
         return null;  // Redis Miss
     }
 
@@ -188,6 +189,13 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
 
     private <T> T queryCollectionFromRedis(String redisKey, JavaType javaType, Cache<String, Object> localCache) {
         String redisJson = stringRedisTemplate.opsForValue().get(redisKey);
+
+        // Redis 命中空值哨兵（必须在 isNotBlank 之前检查！原因同 queryFromRedis）
+        if (NULL_SENTINEL_REDIS.equals(redisJson)) {
+            localCache.put(redisKey, NULL_SENTINEL);
+            log.debug("L2 命中空值哨兵(集合), key={}", redisKey);
+            return null;
+        }
 
         if (StrUtil.isNotBlank(redisJson)) {
             try {
@@ -200,12 +208,6 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
                 stringRedisTemplate.delete(redisKey);
                 return null;
             }
-        }
-
-        if (NULL_SENTINEL_REDIS.equals(redisJson)) {
-            localCache.put(redisKey, NULL_SENTINEL);
-            log.debug("L2 命中空值哨兵(集合), key={}", redisKey);
-            return null;
         }
 
         return null;

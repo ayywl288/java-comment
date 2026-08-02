@@ -23,6 +23,10 @@ import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.concurrent.TimeUnit;
+
+import static com.hmdp.utils.RedisConstants.*;
+
 /**
  * <p>
  * 服务实现类
@@ -110,8 +114,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 .update();
         if (!success) {
             // 不可恢复：Redis 与 DB 库存不一致，补偿 Redis
-            compensateRedisStock(voucherId, userId);
-            log.error("券 {} 库存扣减失败，已补偿 Redis 库存并移除用户下单记录", voucherId);
+            compensateRedisStock(voucherId, userId, voucherOrder.getId());
+            log.error("券 {} 库存扣减失败，orderId={}，已补偿 Redis 库存并标记 CANCELLED", voucherId, voucherOrder.getId());
             throw new RuntimeException("STOCK:库存扣减失败！");
         }
         // 3. 保存订单
@@ -119,14 +123,31 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     }
 
     /**
-     * 补偿 Redis 库存：当 DB 扣减失败时，回滚 Lua 脚本在 Redis 中的操作
+     * 补偿 Redis 库存：当 DB 扣减失败时，回滚 Lua 脚本在 Redis 中的操作。
+     * <p>
+     * 除恢复库存和移除用户防重标记外，还必须：
+     * <ol>
+     *   <li>HSET seckill:tx:{orderId} status=CANCELLED —— 阻止 Consumer 落盘（防碰撞校验）</li>
+     *   <li>ZREM seckill:tx:zset {orderId} —— 阻止对账任务二次补偿（否则对账任务发现
+     *       tx status=SUCCESS 且 DB 无订单，会再次 INCRBY stock+1，导致库存漂移）</li>
+     * </ol>
+     *
+     * @param voucherId 优惠券 ID
+     * @param userId    用户 ID
+     * @param orderId   订单 ID（雪花算法预生成）
      */
-    private void compensateRedisStock(Long voucherId, Long userId) {
+    private void compensateRedisStock(Long voucherId, Long userId, Long orderId) {
         try {
-            stringRedisTemplate.opsForValue().increment("seckill:stock:" + voucherId, 1);
-            stringRedisTemplate.opsForSet().remove("seckill:users:" + voucherId, userId.toString());
+            stringRedisTemplate.opsForValue().increment(SECKILL_STOCK_KEY + voucherId, 1);
+            stringRedisTemplate.opsForSet().remove(SECKILL_USERS_KEY + voucherId, userId.toString());
+            // 标记 CANCELLED + 从 ZSET 移除，防止对账任务二次补偿 → 库存漂移
+            String txKey = SECKILL_TX_KEY + orderId;
+            stringRedisTemplate.opsForHash().put(txKey, "status", "CANCELLED");
+            stringRedisTemplate.expire(txKey, CANCELLED_STATUS_TTL, TimeUnit.SECONDS);
+            stringRedisTemplate.opsForZSet().remove(SECKILL_TX_ZSET_KEY, orderId.toString());
         } catch (Exception e) {
-            log.error("补偿 Redis 库存失败，需人工处理：voucherId={}, userId={}", voucherId, userId, e);
+            log.error("补偿 Redis 库存失败，需人工处理：voucherId={}, userId={}, orderId={}",
+                    voucherId, userId, orderId, e);
         }
     }
 }

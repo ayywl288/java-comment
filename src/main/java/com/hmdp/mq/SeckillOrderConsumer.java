@@ -70,39 +70,20 @@ public class SeckillOrderConsumer implements RocketMQListener<MessageExt> {
         log.info("收到秒杀订单消息：voucherId={}, userId={}, orderId={}, reconsumeTimes={}",
                 voucherId, userId, orderId, messageExt.getReconsumeTimes());
 
-        // 2. 第〇层防碰撞校验：检查事务流水是否已被对账任务标记为 CANCELLED
-        //    若对账任务在 Consumer 处理前发现消息丢失并已补偿 Redis，
-        //    则此 orderId 的 tx status 已被设为 CANCELLED，Consumer 必须中断落盘
-        String txKey = RedisConstants.SECKILL_TX_KEY + orderId;
-        try {
-            Object statusObj = stringRedisTemplate.opsForHash().get(txKey, "status");
-            if ("CANCELLED".equals(statusObj)) {
-                log.warn("订单已被对账任务取消（CANCELLED），跳过落盘, orderId={}, userId={}, voucherId={}",
-                        orderId, userId, voucherId);
-                // 清理 ZSET 索引（对账任务已完成 ZREM，此处幂等清理）
-                stringRedisTemplate.opsForZSet().remove(RedisConstants.SECKILL_TX_ZSET_KEY, orderId.toString());
-                return;  // ACK — 不可恢复，消息不重试
-            }
-        } catch (Exception e) {
-            // Redis 查询失败不阻塞落盘 — CANCELLED 是极小概率事件，
-            // 若此时 Redis 不可达，继续正常流程（落盘后有 DB 幂等兜底）
-            log.warn("查询 CANCELLED 状态异常，跳过防碰撞校验继续落盘, orderId={}", orderId, e);
-        }
-
-        // 3. 第一层幂等校验（快速路径）：通过主键查是否已有订单
+        // 2. 第一层幂等校验（快速路径）：通过主键查是否已有订单
         VoucherOrder existing = voucherOrderService.getById(orderId);
         if (existing != null) {
             log.info("订单已存在，跳过处理, orderId={}", orderId);
             return;  // 幂等 ACK
         }
 
-        // 4. 构造 VoucherOrder 实体
+        // 3. 构造 VoucherOrder 实体
         VoucherOrder voucherOrder = new VoucherOrder();
         voucherOrder.setId(orderId);
         voucherOrder.setUserId(userId);
         voucherOrder.setVoucherId(voucherId);
 
-        // 5. 获取用户级分布式锁
+        // 4. 获取用户级分布式锁
         RLock lock = redissonClient.getLock(LOCK_KEY_PREFIX + userId);
         if (!lock.tryLock()) {
             log.warn("获取分布式锁失败，稍后重试, userId={}, orderId={}", userId, orderId);
@@ -110,6 +91,26 @@ public class SeckillOrderConsumer implements RocketMQListener<MessageExt> {
         }
 
         try {
+            // 5. 第〇层防碰撞校验（必须在锁内！与对账任务的补偿 Lua 互斥）
+            //    若对账任务在 Consumer 持有锁之前已执行补偿，则此时 tx status 已为 CANCELLED，
+            //    Consumer 必须中断落盘，防止"补偿恢复库存后 Consumer 又写入订单"。
+            //    注：对账任务在执行补偿前也会获取同一把用户锁，保证双方互斥。
+            String txKey = RedisConstants.SECKILL_TX_KEY + orderId;
+            try {
+                Object statusObj = stringRedisTemplate.opsForHash().get(txKey, "status");
+                if ("CANCELLED".equals(statusObj)) {
+                    log.warn("订单已被对账任务取消（CANCELLED），跳过落盘, orderId={}, userId={}, voucherId={}",
+                            orderId, userId, voucherId);
+                    // 清理 ZSET 索引（对账任务已完成 ZREM，此处幂等清理）
+                    stringRedisTemplate.opsForZSet().remove(RedisConstants.SECKILL_TX_ZSET_KEY, orderId.toString());
+                    return;  // ACK — 不可恢复，消息不重试
+                }
+            } catch (Exception e) {
+                // Redis 查询失败不阻塞落盘 — CANCELLED 是极小概率事件，
+                // 若此时 Redis 不可达，继续正常流程（落盘后有 DB 幂等兜底）
+                log.warn("查询 CANCELLED 状态异常，跳过防碰撞校验继续落盘, orderId={}", orderId, e);
+            }
+
             // 6. 执行 DB 操作（@Transactional 保证原子性）
             voucherOrderService.createVoucherOrder(voucherOrder);
             log.info("订单创建成功, orderId={}", orderId);
