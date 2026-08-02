@@ -18,6 +18,16 @@ public class RedisConstants {
 
     public static final String SECKILL_STOCK_KEY = "seckill:stock:";
     public static final String SECKILL_USERS_KEY = "seckill:users:";
+    /** 秒杀事务流水 Key 前缀（Hash，存 voucherId/userId/status/createTime） */
+    public static final String SECKILL_TX_KEY = "seckill:tx:";
+    /** 秒杀事务流水 TTL（秒），需覆盖 RocketMQ 最大回查周期 */
+    public static final long SECKILL_TX_TTL = 900L;
+    /** 秒杀事务流水 ZSET 时间索引 Key（score=创建时间戳, member=orderId） */
+    public static final String SECKILL_TX_ZSET_KEY = "seckill:tx:zset";
+    /** 对账滑动窗口（秒）：只处理创建时间 > 5 分钟的订单，给 Consumer 充足处理时间 */
+    public static final long RECONCILIATION_WINDOW_SECONDS = 300L;
+    /** CANCELLED 状态保留 TTL（秒），供消费端防碰撞校验 */
+    public static final long CANCELLED_STATUS_TTL = 600L;
     public static final String BLOG_LIKED_KEY = "blog:liked:";
     public static final String COMMON_FOLLOW_KEY = "follows:";
     public static final String FEED_KEY = "feed:";
