@@ -5,8 +5,10 @@ import org.apache.rocketmq.client.producer.TransactionListener;
 import org.apache.rocketmq.client.producer.TransactionMQProducer;
 import org.apache.rocketmq.spring.autoconfigure.RocketMQProperties;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.messaging.converter.MessageConverter;
 
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -45,7 +47,9 @@ public class RocketMQConfig {
      * @param properties 读取 yaml 中的 rocketmq 配置
      */
     @Bean
-    public RocketMQTemplate rocketMQTemplate(RocketMQProperties properties, TransactionListener seckillOrderTransactionListener) {
+    public RocketMQTemplate rocketMQTemplate(RocketMQProperties properties,
+                                             TransactionListener seckillOrderTransactionListener,
+                                             ObjectProvider<MessageConverter> messageConverterProvider) {
         RocketMQTemplate template = new RocketMQTemplate();
 
         TransactionMQProducer producer = new TransactionMQProducer();
@@ -70,6 +74,15 @@ public class RocketMQConfig {
         ));
 
         template.setProducer(producer);
+
+        // 修复：自定义 Template 绕过了自动配置，而自动配置原本会注入 RocketMQMessageConverter
+        //（Jackson 组合转换器）。缺了它，任何非 String 载荷（如 CacheEvictionMessage）发送时
+        // 会在 RocketMQUtil.convertToRocketMessage 中被强转 String 抛 ClassCastException，
+        // 导致缓存失效广播从未发出过（L1 失效一直只能靠 Caffeine 8s TTL 兜底）。
+        MessageConverter converter = messageConverterProvider.getIfAvailable();
+        if (converter != null) {
+            template.setMessageConverter(converter);
+        }
 
         // 注意：不要手动调用 producer.start()！
         // RocketMQTemplate 实现了 InitializingBean，Spring 会在 Bean 初始化完成后

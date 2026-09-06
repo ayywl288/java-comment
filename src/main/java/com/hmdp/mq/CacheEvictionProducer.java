@@ -44,8 +44,9 @@ public class CacheEvictionProducer {
         CacheEvictionMessage message = new CacheEvictionMessage(key, cacheType);
 
         try {
-            // 同步发送，确保 Broker 确认收到
-            SendResult sendResult = rocketMQTemplate.syncSend(CACHE_EVICTION_TOPIC, message);
+            // 显式序列化为 JSON 字符串再发送：消费端契约是 RocketMQListener<String> + 手动反序列化，
+            // 与秒杀链路的 String 载荷风格一致，不依赖 Template 上消息转换器的装配情况
+            SendResult sendResult = rocketMQTemplate.syncSend(CACHE_EVICTION_TOPIC, JSONUtil.toJsonStr(message));
 
             if (SendStatus.SEND_OK.equals(sendResult.getSendStatus())) {
                 log.info("缓存淘汰广播发送成功, topic={}, key={}, msgId={}",
