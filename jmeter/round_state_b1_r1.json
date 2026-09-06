@@ -1,0 +1,15 @@
+{
+  "createdAt": "2026-09-06 22:08:55",
+  "epoch": 1788703735,
+  "stockPerVoucher": 150,
+  "vouchers": [
+    {
+      "id": 20,
+      "stock": 150
+    },
+    {
+      "id": 21,
+      "stock": 150
+    }
+  ]
+}

@@ -31,3 +31,16 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### Stress test artifacts (v2) ###
+logs/
+app.log
+gc*.log*
+jmeter.log
+jmeter/jmeter_tokens.csv
+jmeter/seckill_ids.csv
+jmeter/round_state.json
+jmeter/reports/
+
+__pycache__/
+*.pyc

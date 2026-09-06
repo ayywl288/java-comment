@@ -1,0 +1,64 @@
+version: '3.8'
+services:
+  namesrv:
+    image: apache/rocketmq:5.5.0
+    container_name: rmqnamesrv
+    mem_limit: 1g # 16GB 主机压测保护：WSL2 默认只能拿一半内存，中间件必须限额
+    ports:
+      - 9876:9876
+    networks:
+      - rocketmq
+    command: sh mqnamesrv
+  broker:
+    image: apache/rocketmq:5.5.0
+    container_name: rmqbroker
+    ports:
+      - 10909:10909
+      - 10911:10911
+      - 10912:10912
+    volumes:
+      - ./conf/broker.conf:/home/rocketmq/rocketmq-5.5.0/conf/broker.conf
+      - ./data/broker/:/home/rocketmq/rocketmq-5.5.0/store
+    environment:
+      - NAMESRV_ADDR=rmqnamesrv:9876
+    mem_limit: 3g # Broker 限额；镜像按 cgroup 自算 JVM 堆，超限会 OOMKill 报错而非拖死宿主机
+    depends_on:
+      - namesrv
+    restart: on-failure
+    networks:
+      - rocketmq
+    command: sh mqbroker -c /home/rocketmq/rocketmq-5.5.0/conf/broker.conf
+  proxy:
+    image: apache/rocketmq:5.5.0
+    container_name: rmqproxy
+    volumes:
+      - ./conf/proxy.conf:/home/rocketmq/rocketmq-5.5.0/conf/proxy.conf
+    networks:
+      - rocketmq
+    depends_on:
+      - broker
+      - namesrv
+    ports:
+      - 8080:8080
+      - 8081:8081
+    restart: on-failure
+    environment:
+      - NAMESRV_ADDR=rmqnamesrv:9876
+    mem_limit: 1g
+    command: sh mqproxy
+  dashboard:
+    image: apacherocketmq/rocketmq-dashboard:latest
+    container_name: rmqdashboard
+    ports:
+      - 8082:8082
+    networks:
+      - rocketmq
+    depends_on:
+      - namesrv
+    restart: on-failure
+    environment:
+      - JAVA_OPTS=-Drocketmq.namesrv.addr=rmqnamesrv:9876 -Xms256m -Xmx256m
+    mem_limit: 512m
+networks:
+  rocketmq:
+    driver: bridge

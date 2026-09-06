@@ -1,11 +1,15 @@
 server:
   port: 8083
+  tomcat:
+    threads:
+      max: 200 # 压测 v2 显式声明（默认即 200）。500/1000 并发档的延迟退化主要是排队效应，报告如实记录
+      min-spare: 20
 spring:
   application:
     name: hmdp
   datasource:
     driver-class-name: com.mysql.jdbc.Driver
-    url: jdbc:mysql://127.0.0.1:3306/hmdp?useSSL=false&serverTimezone=UTC
+    url: jdbc:mysql://127.0.0.1:3306/hmdp?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
     username: root
     password: ayywl123..
   redis:
@@ -14,9 +18,9 @@ spring:
     password: ayywl123..
     lettuce:
       pool:
-        max-active: 10
-        max-idle: 10
-        min-idle: 1
+        max-active: 200 # 压测 v2：原 10，1000 并发下连接池争抢
+        max-idle: 50
+        min-idle: 10
         time-between-eviction-runs: 10s
   jackson:
     default-property-inclusion: non_null # JSON处理时忽略非空字段
@@ -37,6 +41,8 @@ rocketmq:
     consume-thread-max: 8
     # 最大重试次数（触发超过次数后消息进入 DLQ 死信队列）
     max-reconsume-times: 3
+# 压测期间的日志配置（warn + 落文件）见 docs/7.stress_testing_report_v2.md 环境快照；
+# 日常开发用 debug 控制台输出。注意：压测时必须临时调低，debug 同步刷盘会拖垮吞吐。
 logging:
   level:
     com.hmdp: debug
