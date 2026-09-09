@@ -35,12 +35,14 @@ public class CacheEvictionProducer {
      * 发送缓存淘汰广播消息
      * <p>
      * 使用 RocketMQ 同步发送，确保消息成功写入 Broker 后才返回。
-     * 如果发送失败，仅记录日志（Caffeine 8s TTL 会自动兜底），不阻塞主流程。
+     * 发送异常与非 SEND_OK 状态都会记录日志，并以返回值明确告知调用方，
+     * 避免被误判为发送成功；调用方（提交后协调层）决定如何处置。
      *
-     * @param cacheType 缓存类型（"shop" / "voucher"）
+     * @param cacheType 缓存类型（"shop" / "voucher_shop"）
      * @param key       缓存 key（完整 key，如 "cache:shop:1"）
+     * @return true 仅当 Broker 确认 SEND_OK；发送异常或状态非 SEND_OK 均返回 false
      */
-    public void sendCacheEvictionMessage(String cacheType, String key) {
+    public boolean sendCacheEvictionMessage(String cacheType, String key) {
         CacheEvictionMessage message = new CacheEvictionMessage(key, cacheType);
 
         try {
@@ -51,14 +53,14 @@ public class CacheEvictionProducer {
             if (SendStatus.SEND_OK.equals(sendResult.getSendStatus())) {
                 log.info("缓存淘汰广播发送成功, topic={}, key={}, msgId={}",
                         CACHE_EVICTION_TOPIC, key, sendResult.getMsgId());
-            } else {
-                log.warn("缓存淘汰广播发送状态异常, topic={}, key={}, status={}",
-                        CACHE_EVICTION_TOPIC, key, sendResult.getSendStatus());
+                return true;
             }
+            log.error("缓存淘汰广播发送状态异常（非 SEND_OK，按发送失败处理）, topic={}, key={}, status={}",
+                    CACHE_EVICTION_TOPIC, key, sendResult.getSendStatus());
+            return false;
         } catch (Exception e) {
-            // 发送失败不阻塞主流程 —— Caffeine 8s TTL 会兜底自动过期
-            log.error("缓存淘汰广播发送失败（Caffeine TTL 将兜底）, topic={}, key={}",
-                    CACHE_EVICTION_TOPIC, key, e);
+            log.error("缓存淘汰广播发送失败, topic={}, key={}", CACHE_EVICTION_TOPIC, key, e);
+            return false;
         }
     }
 }

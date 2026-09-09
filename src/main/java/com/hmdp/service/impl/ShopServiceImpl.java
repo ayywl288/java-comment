@@ -8,7 +8,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.Shop;
 import com.hmdp.mapper.ShopMapper;
-import com.hmdp.mq.CacheEvictionProducer;
+import com.hmdp.event.CacheEvictionEvent;
 import com.hmdp.service.IMultiLevelCacheService;
 import com.hmdp.service.IShopService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
@@ -18,6 +18,7 @@ import com.hmdp.utils.SystemConstants;
 import com.hmdp.vo.ShopCacheVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.geo.Distance;
 import org.springframework.data.geo.GeoResult;
 import org.springframework.data.geo.GeoResults;
@@ -53,7 +54,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     private final StringRedisTemplate stringRedisTemplate;
     private final CacheClientUtils cacheClientUtils;
     private final IMultiLevelCacheService multiLevelCacheService;
-    private final CacheEvictionProducer cacheEvictionProducer;
+    private final ApplicationEventPublisher eventPublisher;
 
     // 线程池
     private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
@@ -102,17 +103,27 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
      * 更新商铺信息并淘汰缓存
      * <p>
      * 执行顺序（关键！）：
-     * 1. 更新 MySQL（持久化层）
-     * 2. 删除 Redis（L2）—— 立即生效，后续读请求走 DB 获取最新数据
-     * 3. 发送 RocketMQ 广播 —— 通知集群所有节点清除 Caffeine（L1）
+     * 1. 更新 MySQL（事务内）
+     * 2. 发布缓存失效事件 —— 事务提交后由 {@link com.hmdp.event.CacheEvictionListener} 执行：
+     *    先删 Redis（L2 立即生效），再发送 RocketMQ 广播通知集群所有节点清除 Caffeine（L1）
+     * <p>
+     * 为什么失效操作放在事务提交后？
+     * - 提交前删缓存/发广播：若事务随后回滚，其他请求会回填"被误删前的旧数据"，
+     *   广播还会让各节点清掉本应继续有效的缓存
+     * - 提交后执行：保证失效动作只发生在数据真正变更之后；提交后失败仅记录，
+     *   不改变已成功提交的业务结果
      * <p>
      * 为什么先删 Redis 再发广播？
      * - Redis 是共享的，立即删除确保任何节点读请求不会再读到旧 Redis 数据
-     * - 广播是异步的，可能有延迟，但 Caffeine 8s TTL 兜底保证最终一致性 ≤ 8s
+     * - 广播是异步的，可能有延迟
      * <p>
-     * 为什么不用 @Transactional 包裹 MQ 发送？
-     * - 发送 MQ 是通知型操作，失败不阻塞主流程（8s TTL 兜底）
-     * - 如果放在事务内，MQ 发送失败会导致 DB 回滚，过于激进
+     * 已知边界（本机制不消除）：
+     * - 普通 Redis 写入不随 MySQL 事务自动回滚（本方法只发布事件、不写 Redis，无此问题，
+     *   但同事务内的其他 Redis 写需自行注意）
+     * - Redis 删除失败会停止本次广播，Redis 旧值残留至其自身 TTL 自然过期
+     * - "DB 提交完成 → 缓存删除"窗口内，并发读可能将旧值回填进 Redis/Caffeine
+     * - 广播丢失不自动重试；各节点 Caffeine 旧值最多驻留至自身 expireAfterWrite(8s)
+     *   自然过期 —— 8s 只是单节点本地缓存的驻留上限，不能保证整个系统 8s 内一致
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -122,16 +133,17 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
             return Result.fail("店铺 id 不能为空");
         }
 
-        // 1. 更新 MySQL
-        updateById(shop);
+        // 1. 更新 MySQL；影响 0 行视为失败，不发送失效通知
+        boolean updated = updateById(shop);
+        if (!updated) {
+            log.warn("商铺 DB 更新影响 0 行，跳过缓存失效, id={}", id);
+            return Result.fail("店铺不存在或数据未变更");
+        }
         log.info("商铺 DB 更新完成, id={}", id);
 
-        // 2. 删除 Redis（L2 立即生效）
+        // 2. 发布失效事件：事务提交后才会执行删 Redis + 广播（事务回滚则不执行）
         String redisKey = CACHE_SHOP_KEY + id;
-        multiLevelCacheService.evictRedisCache(redisKey);
-
-        // 3. 发送 RocketMQ 广播 → 集群所有节点清除 Caffeine（L1）
-        cacheEvictionProducer.sendCacheEvictionMessage("shop", redisKey);
+        eventPublisher.publishEvent(new CacheEvictionEvent("shop", redisKey));
 
         return Result.ok();
     }
