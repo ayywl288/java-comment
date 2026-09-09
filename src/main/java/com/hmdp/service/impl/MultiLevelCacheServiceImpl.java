@@ -62,6 +62,59 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
      */
     private static final String NULL_SENTINEL_REDIS = "\0NULL\0";
 
+    // ==================== L2 查询结果类型 ====================
+
+    /**
+     * L2 Redis 查询状态
+     */
+    private enum RedisLookupStatus {
+        /** Redis 未命中（或脏数据已删除），需要降级查 DB */
+        MISS,
+        /** 命中空值哨兵：业务上不存在，直接返回 null，停止回源 */
+        NULL_SENTINEL,
+        /** 命中正常数据（空集合也是合法命中） */
+        HIT
+    }
+
+    /**
+     * L2 Redis 查询结果：用类型系统区分三种状态，避免 null 同时表达
+     * "命中空值哨兵"和"未命中"两种语义（该歧义曾导致哨兵命中后仍抢锁回源 DB）
+     */
+    private static final class RedisLookup<T> {
+
+        private final RedisLookupStatus status;
+        private final T value;
+
+        private RedisLookup(RedisLookupStatus status, T value) {
+            this.status = status;
+            this.value = value;
+        }
+
+        static <T> RedisLookup<T> miss() {
+            return new RedisLookup<>(RedisLookupStatus.MISS, null);
+        }
+
+        static <T> RedisLookup<T> nullSentinel() {
+            return new RedisLookup<>(RedisLookupStatus.NULL_SENTINEL, null);
+        }
+
+        static <T> RedisLookup<T> hit(T value) {
+            return new RedisLookup<>(RedisLookupStatus.HIT, value);
+        }
+
+        boolean isHit() {
+            return status == RedisLookupStatus.HIT;
+        }
+
+        boolean isNullSentinel() {
+            return status == RedisLookupStatus.NULL_SENTINEL;
+        }
+
+        T value() {
+            return value;
+        }
+    }
+
     // ==================== 读链路：单实体（Class<T>） ====================
 
     @Override
@@ -87,9 +140,13 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
         }
 
         // ── L2: Redis + 反序列化 + 回填 L1 ──
-        T redisValue = queryFromRedis(redisKey, type, localCache);
-        if (redisValue != null) {
-            return redisValue;
+        RedisLookup<T> l2 = queryFromRedis(redisKey, type, localCache);
+        if (l2.isHit()) {
+            return l2.value();
+        }
+        if (l2.isNullSentinel()) {
+            // 命中空值哨兵：业务上不存在，停止回源（不抢重建锁、不查 DB）
+            return null;
         }
 
         // ── L3: DB + 防击穿锁 ──
@@ -123,9 +180,13 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
         }
 
         // ── L2: Redis ──
-        T redisValue = queryCollectionFromRedis(redisKey, javaType, localCache);
-        if (redisValue != null) {
-            return redisValue;
+        RedisLookup<T> l2 = queryCollectionFromRedis(redisKey, javaType, localCache);
+        if (l2.isHit()) {
+            return l2.value();
+        }
+        if (l2.isNullSentinel()) {
+            // 命中空值哨兵：业务上不存在，停止回源（不抢重建锁、不查 DB）
+            return null;
         }
 
         // ── L3: DB ──
@@ -155,9 +216,9 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
     /**
      * 查询 Redis + 反序列化 + 回填 Caffeine，空哨兵也处理
      *
-     * @return 非 null 表示命中（包括空值哨兵）；null 表示 Miss，需降级查 DB
+     * @return 三态结果：HIT（正常数据，含空集合）/ NULL_SENTINEL（空值哨兵，停止回源）/ MISS（降级查 DB）
      */
-    private <T> T queryFromRedis(String redisKey, Class<T> type, Cache<String, Object> localCache) {
+    private <T> RedisLookup<T> queryFromRedis(String redisKey, Class<T> type, Cache<String, Object> localCache) {
         String redisJson = stringRedisTemplate.opsForValue().get(redisKey);
 
         // Redis 命中空值哨兵（必须在 isNotBlank 之前检查！
@@ -165,7 +226,7 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
         if (NULL_SENTINEL_REDIS.equals(redisJson)) {
             localCache.put(redisKey, NULL_SENTINEL);
             log.debug("L2 命中空值哨兵, key={}", redisKey);
-            return null;
+            return RedisLookup.nullSentinel();
         }
 
         // Redis 命中正常数据
@@ -174,27 +235,32 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
                 T value = objectMapper.readValue(redisJson, type);
                 localCache.put(redisKey, value);
                 log.debug("L2 命中 → 回填 L1, key={}", redisKey);
-                return value;
+                return RedisLookup.hit(value);
             } catch (Exception e) {
                 log.error("L2 JSON 反序列化失败，删除脏缓存, key={}", redisKey, e);
                 stringRedisTemplate.delete(redisKey);
-                return null;  // 降级查 DB
+                return RedisLookup.miss();  // 脏数据按未命中处理，降级查 DB
             }
         }
 
-        return null;  // Redis Miss
+        return RedisLookup.miss();  // Redis Miss
     }
 
     // ==================== L2 Redis 查询（泛型集合） ====================
 
-    private <T> T queryCollectionFromRedis(String redisKey, JavaType javaType, Cache<String, Object> localCache) {
+    /**
+     * 查询 Redis + 反序列化 + 回填 Caffeine（泛型集合版本）
+     *
+     * @return 三态结果：HIT（正常数据，空集合也是合法命中）/ NULL_SENTINEL（空值哨兵，停止回源）/ MISS（降级查 DB）
+     */
+    private <T> RedisLookup<T> queryCollectionFromRedis(String redisKey, JavaType javaType, Cache<String, Object> localCache) {
         String redisJson = stringRedisTemplate.opsForValue().get(redisKey);
 
         // Redis 命中空值哨兵（必须在 isNotBlank 之前检查！原因同 queryFromRedis）
         if (NULL_SENTINEL_REDIS.equals(redisJson)) {
             localCache.put(redisKey, NULL_SENTINEL);
             log.debug("L2 命中空值哨兵(集合), key={}", redisKey);
-            return null;
+            return RedisLookup.nullSentinel();
         }
 
         if (StrUtil.isNotBlank(redisJson)) {
@@ -202,15 +268,15 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
                 T value = objectMapper.readValue(redisJson, javaType);
                 localCache.put(redisKey, value);
                 log.debug("L2 命中(集合) → 回填 L1, key={}", redisKey);
-                return value;
+                return RedisLookup.hit(value);
             } catch (Exception e) {
                 log.error("L2 集合 JSON 反序列化失败，删除脏缓存, key={}", redisKey, e);
                 stringRedisTemplate.delete(redisKey);
-                return null;
+                return RedisLookup.miss();  // 脏数据按未命中处理，降级查 DB
             }
         }
 
-        return null;
+        return RedisLookup.miss();  // Redis Miss
     }
 
     // ==================== L3 DB 查询 + 防击穿锁（单实体） ====================
@@ -233,9 +299,13 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
             }
 
             // ── Double Check ──
-            T redisValue = queryFromRedis(redisKey, type, localCache);
-            if (redisValue != null) {
-                return redisValue;
+            RedisLookup<T> secondLookup = queryFromRedis(redisKey, type, localCache);
+            if (secondLookup.isHit()) {
+                return secondLookup.value();
+            }
+            if (secondLookup.isNullSentinel()) {
+                // 锁内二次查询命中哨兵：其他线程已确认该数据不存在，停止回源（锁由 finally 释放）
+                return null;
             }
 
             // ── 查 DB ──
@@ -282,9 +352,13 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
             }
 
             // ── Double Check ──
-            T redisValue = queryCollectionFromRedis(redisKey, javaType, localCache);
-            if (redisValue != null) {
-                return redisValue;
+            RedisLookup<T> secondLookup = queryCollectionFromRedis(redisKey, javaType, localCache);
+            if (secondLookup.isHit()) {
+                return secondLookup.value();
+            }
+            if (secondLookup.isNullSentinel()) {
+                // 锁内二次查询命中哨兵：其他线程已确认该数据不存在，停止回源（锁由 finally 释放）
+                return null;
             }
 
             // ── 查 DB ──
