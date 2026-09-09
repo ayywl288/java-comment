@@ -160,7 +160,7 @@ class MultiLevelCacheServiceImplTest {
         assertNull(result);
         assertEquals(0, dbCalls.get(), "Double Check 命中空值哨兵后不应查询数据库");
         verify(redissonClient).getLock("lock:cache:reconstruct:" + SHOP_KEY);
-        verify(lock).tryLock(1L, TimeUnit.SECONDS);
+        verify(lock).tryLock(1000L, TimeUnit.MILLISECONDS);
         verify(lock).unlock();
         verify(lock, never()).forceUnlock();
     }
@@ -299,7 +299,7 @@ class MultiLevelCacheServiceImplTest {
         assertNull(result);
         assertEquals(0, dbCalls.get(), "集合 Double Check 命中空值哨兵后不应查询数据库");
         verify(redissonClient).getLock("lock:cache:reconstruct:" + VOUCHER_SHOP_KEY);
-        verify(lock).tryLock(1L, TimeUnit.SECONDS);
+        verify(lock).tryLock(1000L, TimeUnit.MILLISECONDS);
         verify(lock).unlock();
     }
 
