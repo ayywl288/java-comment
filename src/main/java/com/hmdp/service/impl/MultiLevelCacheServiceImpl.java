@@ -27,16 +27,20 @@ import static com.hmdp.utils.RedisConstants.*;
  * 三级读链路：Caffeine(L1) → Redis(L2) → DB(L3)
  * <p>
  * 关键设计决策：
- * - L1 命中：零网络、零拷贝（直接返回不可变对象引用），< 1μs 延迟
+ * - L1 命中：零网络、零拷贝（直接返回不可变对象引用），无网络往返开销
  * - L1 未命中 → L2 命中：JSON 反序列化 → 写入 L1 → 返回（仅首次有反序列化开销）
  * - L1 + L2 均未命中：Redisson 分布式锁（有界等待循环，重试前重检 L1/L2）→ 单线程回写 DB → 写入 L2 + L1；
  *   锁竞争等待有总预算（单调时钟），预算耗尽/锁或 Redis 故障/中断均快速失败，不无锁回源
  * - L1 TTL=8s（Caffeine expireAfterWrite），L2 TTL 可配置（默认 60s + 随机偏移）
  * <p>
- * 一致性保障（AP 模型）：
- * - 主路径：RocketMQ 广播 → 各节点立即 evict L1
- * - 兜底：Caffeine 8s TTL → 最坏情况 8s 后自动过期
+ * 一致性边界（AP 模型）：
+ * - 主路径：RocketMQ 广播 → 各节点 evict L1（广播丢失时无自动重试，见下）
+ * - Caffeine 8s TTL 仅是单节点单条目的本地过期上限，不构成全系统一致性上界：
+ *   广播正常时旧值窗口通常远小于 8s；广播延迟/丢失时各节点旧值最多驻留至自身
+ *   条目自然过期，当前无主动恢复保证
  * - 并发控制：Redisson 分布式锁防击穿
+ * <p>
+ * 空值哨兵与正常值共用对应的业务缓存（shopCache/voucherCache），无独立哨兵缓存。
  *
  * @author architecture-refactor
  */
@@ -45,9 +49,8 @@ import static com.hmdp.utils.RedisConstants.*;
 @RequiredArgsConstructor
 public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
 
-    private final Cache<String, Object> shopCache;       // Caffeine L1: 商铺
-    private final Cache<String, Object> voucherCache;     // Caffeine L1: 优惠券
-    private final Cache<String, Object> nullValueCache;   // Caffeine L1: 空值哨兵
+    private final Cache<String, Object> shopCache;       // Caffeine L1: 商铺（含空值哨兵）
+    private final Cache<String, Object> voucherCache;     // Caffeine L1: 优惠券（含空值哨兵）
 
     private final StringRedisTemplate stringRedisTemplate;
     private final RedissonClient redissonClient;
@@ -228,8 +231,8 @@ public class MultiLevelCacheServiceImpl implements IMultiLevelCacheService {
     public void evictLocalCache(String cacheType, String key) {
         Cache<String, Object> localCache = selectLocalCache(cacheType);
         if (localCache != null) {
+            // 空值哨兵与正常值共用同一业务缓存，一次 invalidate 同时清除两者
             localCache.invalidate(key);
-            nullValueCache.invalidate(key);
             log.info("L1 本地缓存已失效, cacheType={}, key={}", cacheType, key);
         }
     }

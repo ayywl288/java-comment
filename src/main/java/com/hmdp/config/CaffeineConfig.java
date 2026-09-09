@@ -12,14 +12,19 @@ import java.util.concurrent.TimeUnit;
  * Caffeine 本地缓存（L1）配置
  * <p>
  * 核心原则：
- * 1. Caffeine 命中必须做到零网络依赖、零对象拷贝 —— 直接返回不可变对象引用
- * 2. expireAfterWrite 设为 8 秒 —— 短 TTL 兜底 RocketMQ 广播延迟，保证最终一致性 ≤ 8s
- * 3. recordStats 开启统计 —— 用于监控命中率，验证 L1 是否拦截了 >90% 流量
+ * 1. Caffeine 命中零网络依赖、零对象拷贝 —— 直接返回不可变对象引用
+ * 2. expireAfterWrite 设为 8 秒 —— 这只是单节点单条目的本地过期上限，
+ *    不构成全系统一致性上界：广播正常时旧值窗口通常远小于 8s；
+ *    广播延迟/丢失时各节点旧值最多驻留至自身条目自然过期，当前无主动恢复机制
+ * 3. recordStats 开启统计 —— 仅提供命中率观测能力（当前无已实测的命中率结论）
  * 4. maximumSize 硬限制 —— 防止本地缓存撑爆 JVM 堆内存
  * <p>
  * 为什么是 8 秒？
- * - 足够短：即使 RocketMQ 广播消息延迟/丢失，脏数据窗口 ≤ 8s（符合 AP 模型）
+ * - 足够短：即使 RocketMQ 广播消息延迟/丢失，本地旧值的驻留也有明确上限（符合 AP 模型）
  * - 足够长：对热 key 而言，8s 内的重复请求全部本地命中，省去 N 次 Redis 网络往返
+ * <p>
+ * 空值哨兵（防穿透标记）与正常值共用下方对应业务缓存（shopCache/voucherCache），
+ * 不设独立哨兵缓存；本地失效一次 invalidate 即同时清除正常值与哨兵。
  *
  * @author architecture-refactor
  */
@@ -28,7 +33,7 @@ import java.util.concurrent.TimeUnit;
 public class CaffeineConfig {
 
     /**
-     * 商铺缓存（L1）
+     * 商铺缓存（L1）：正常值与空值哨兵共用本缓存
      * <p>
      * 容量估算：假设 10,000 个商铺，每个 ShopCacheVO ≈ 2KB → 20MB 内存
      */
@@ -46,7 +51,7 @@ public class CaffeineConfig {
     }
 
     /**
-     * 优惠券缓存（L1）
+     * 优惠券缓存（L1）：正常值与空值哨兵共用本缓存
      * <p>
      * 容量估算：假设 5,000 个优惠券，每个 VoucherCacheVO ≈ 1KB → 5MB 内存
      */
@@ -60,22 +65,6 @@ public class CaffeineConfig {
                         log.debug("Caffeine[voucher] 淘汰: key={}, cause={}", key, cause))
                 .build();
         log.info("Caffeine[voucher] L1 缓存初始化完成: maximumSize=5000, expireAfterWrite=8s");
-        return cache;
-    }
-
-    /**
-     * 缓存空值穿透标记专用缓存（L1）
-     * <p>
-     * 容量小、TTL 短，专门存储已确认不存在的 key，防止穿透到 DB。
-     */
-    @Bean
-    public Cache<String, Object> nullValueCache() {
-        Cache<String, Object> cache = Caffeine.newBuilder()
-                .maximumSize(1_000)
-                .expireAfterWrite(5, TimeUnit.SECONDS)
-                .recordStats()
-                .build();
-        log.info("Caffeine[nullValue] L1 空值缓存初始化完成: maximumSize=1000, expireAfterWrite=5s");
         return cache;
     }
 }

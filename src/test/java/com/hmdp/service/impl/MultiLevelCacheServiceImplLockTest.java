@@ -101,7 +101,7 @@ class MultiLevelCacheServiceImplLockTest {
         objectMapper.registerModule(new JavaTimeModule());
 
         service = new MultiLevelCacheServiceImpl(
-                shopCache, voucherCache, Caffeine.newBuilder().build(),
+                shopCache, voucherCache,
                 stringRedisTemplate, redissonClient, objectMapper);
 
         // 可控时间：预算 200ms、休眠 5ms —— 快速耗尽预算，无长睡、无毫秒级断言

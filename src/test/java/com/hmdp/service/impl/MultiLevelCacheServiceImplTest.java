@@ -69,7 +69,6 @@ class MultiLevelCacheServiceImplTest {
 
     private Cache<String, Object> shopCache;
     private Cache<String, Object> voucherCache;
-    private Cache<String, Object> nullValueCache;
 
     private ObjectMapper objectMapper;
     private MultiLevelCacheServiceImpl service;
@@ -89,13 +88,12 @@ class MultiLevelCacheServiceImplTest {
 
         shopCache = Caffeine.newBuilder().build();
         voucherCache = Caffeine.newBuilder().build();
-        nullValueCache = Caffeine.newBuilder().build();
 
         objectMapper = new ObjectMapper();
         objectMapper.registerModule(new JavaTimeModule());
 
         service = new MultiLevelCacheServiceImpl(
-                shopCache, voucherCache, nullValueCache,
+                shopCache, voucherCache,
                 stringRedisTemplate, redissonClient, objectMapper);
     }
 
@@ -371,5 +369,40 @@ class MultiLevelCacheServiceImplTest {
         verify(valueOps).set(eq(VOUCHER_SHOP_KEY), eq(objectMapper.writeValueAsString(vos)),
                 anyLong(), eq(TimeUnit.SECONDS));
         assertNotNull(voucherCache.getIfPresent(VOUCHER_SHOP_KEY));
+    }
+
+    // ==================== 本地失效：正常值与空值哨兵共用业务缓存 ====================
+
+    /**
+     * evictLocalCache 必须清除业务缓存中的正常值与空值哨兵（两者共用同一缓存，无独立哨兵缓存）：
+     * - 正常值：L2 命中回填 L1 → 失效后 L1 清空
+     * - 空哨兵：DB 确认不存在写入 L1 → 失效后 L1 清空，后续查询重新走 L2/DB
+     */
+    @Test
+    void evictLocalCache_clearsBothNormalValueAndNullSentinel() throws Exception {
+        // 1) 正常值：L2 命中回填 L1
+        when(valueOps.get(SHOP_KEY)).thenReturn(objectMapper.writeValueAsString(shopVO()));
+        service.queryWithMultiLevelCache("shop", 1L, ShopCacheVO.class, id -> null, 60L);
+        assertNotNull(shopCache.getIfPresent(SHOP_KEY), "L2 命中应回填 L1");
+
+        service.evictLocalCache("shop", SHOP_KEY);
+        assertNull(shopCache.getIfPresent(SHOP_KEY), "失效应清除业务缓存中的正常值");
+
+        // 2) 空值哨兵：DB 确认不存在 → 哨兵写入业务缓存（与正常值共用）
+        when(valueOps.get(SHOP_KEY)).thenReturn(null);
+        service.queryWithMultiLevelCache("shop", 1L, ShopCacheVO.class, id -> null, 60L);
+        assertNotNull(shopCache.getIfPresent(SHOP_KEY), "空值哨兵应写入业务缓存（与正常值共用）");
+
+        service.evictLocalCache("shop", SHOP_KEY);
+        assertNull(shopCache.getIfPresent(SHOP_KEY), "失效应清除业务缓存中的空值哨兵");
+
+        // 3) 失效后再次查询：哨兵已清除，应重新走 L2 → DB 并重建哨兵
+        AtomicInteger dbCalls = new AtomicInteger();
+        service.queryWithMultiLevelCache("shop", 1L, ShopCacheVO.class, id -> {
+            dbCalls.incrementAndGet();
+            return null;
+        }, 60L);
+        assertEquals(1, dbCalls.get(), "失效后查询应重新回源 DB");
+        assertNotNull(shopCache.getIfPresent(SHOP_KEY), "回源后应重建哨兵");
     }
 }
