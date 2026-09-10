@@ -22,16 +22,30 @@ import java.nio.charset.StandardCharsets;
  * <p>
  * 核心职责：
  * 1. 接收 RocketMQ COMMIT 后的可见消息，解析订单数据
- * 2. 防碰撞校验：检查 seckill:tx:{orderId} 是否已被对账任务标记为 CANCELLED
- * 3. 分布式锁串行化同一用户的订单处理（防止并发导致 DB 重复写入）
- * 4. 调用 createVoucherOrder 执行 DB 操作（乐观锁扣库存 + 幂等校验 + 插入订单）
- * 5. 异常分类：不可恢复异常（DUPLICATE/STOCK）→ ACK；可恢复异常 → 抛出让 RocketMQ 重投
+ * 2. 快速幂等：DB 已存在本 orderId 订单则直接 ACK，避免无效加锁
+ * 3. 精确 SUCCESS 门禁：在用户级分布式锁内读取 seckill:tx:{orderId} 的 status，
+ *    仅当状态<b>精确等于 SUCCESS</b> 才允许调用 createVoucherOrder 落库
+ * 4. 异常分类：不可恢复异常（DUPLICATE/STOCK）→ ACK；可恢复异常 → 抛出让 RocketMQ 重投
  * <p>
- * 幂等设计（四层防护）：
- * - 第〇层（防碰撞）：HGET seckill:tx:{orderId} status → CANCELLED 则中断落盘
- * - 第一层（本层）：通过 orderId 快速判断消息是否已处理，避免无效加锁
+ * seckill-fix-01 批次边界（局部失败关闭，不宣称最终一致性已解决）：
+ * - SUCCESS：建单；
+ * - CANCELLED：正常返回、不建单；本批不在此清理任何 Redis 证据（原 ZREM 已移除，
+ *   证据清理属后续补偿链路批次的职责）；
+ * - null、空串、未知值、ORDERED：抛出可重投异常，不建单、不补偿、不改写或删除 Redis 证据；
+ * - Redis 读取异常：包装并保留 cause 向外传播，不吞掉后继续建单，
+ *   也不会进入 DUPLICATE/STOCK 分类被误判为 ACK；
+ * - 解锁仅在 isHeldByCurrentThread 为真时执行，未取得锁不解锁，
+ *   释放失败只记录日志、不掩盖原处理结果。
+ *   注：锁失效后的落库/补偿竞争由后续批次的持久登记门闩解决，本批不宣称已解决。
+ * <p>
+ * 幂等防线（本批视角）：
+ * - 第一层（本层）：通过 orderId 主键快速判断消息是否已处理，避免无效加锁
  * - 第二层（createVoucherOrder）：SELECT count(*) WHERE user_id AND voucher_id
  * - 第三层（DB 终极防线）：tb_voucher_order 表主键 id 唯一约束，重复 INSERT 直接报错
+ * <p>
+ * 已知未覆盖（后续批次处理）：对账 Job 删除证据、旧 Java 补偿不幂等、锁失效竞争、
+ * 持久接管、重试耗尽/DLQ、身份与多源冲突、tb_voucher_order 除主键外的唯一约束、
+ * 活动窗口校验、查询与初始化闭环。
  *
  * @author architecture-refactor
  */
@@ -91,47 +105,70 @@ public class SeckillOrderConsumer implements RocketMQListener<MessageExt> {
         }
 
         try {
-            // 5. 第〇层防碰撞校验（必须在锁内！与对账任务的补偿 Lua 互斥）
-            //    若对账任务在 Consumer 持有锁之前已执行补偿，则此时 tx status 已为 CANCELLED，
-            //    Consumer 必须中断落盘，防止"补偿恢复库存后 Consumer 又写入订单"。
-            //    注：对账任务在执行补偿前也会获取同一把用户锁，保证双方互斥。
-            String txKey = RedisConstants.SECKILL_TX_KEY + orderId;
-            try {
-                Object statusObj = stringRedisTemplate.opsForHash().get(txKey, "status");
-                if ("CANCELLED".equals(statusObj)) {
-                    log.warn("订单已被对账任务取消（CANCELLED），跳过落盘, orderId={}, userId={}, voucherId={}",
-                            orderId, userId, voucherId);
-                    // 清理 ZSET 索引（对账任务已完成 ZREM，此处幂等清理）
-                    stringRedisTemplate.opsForZSet().remove(RedisConstants.SECKILL_TX_ZSET_KEY, orderId.toString());
-                    return;  // ACK — 不可恢复，消息不重试
-                }
-            } catch (Exception e) {
-                // Redis 查询失败不阻塞落盘 — CANCELLED 是极小概率事件，
-                // 若此时 Redis 不可达，继续正常流程（落盘后有 DB 幂等兜底）
-                log.warn("查询 CANCELLED 状态异常，跳过防碰撞校验继续落盘, orderId={}", orderId, e);
+            // 5. 精确 SUCCESS 门禁（必须在锁内读取：与对账任务的补偿链路互斥；
+            //    锁内读取缩小但不消除状态变化窗口，锁失效竞争本批不宣称解决）
+            String status = readTxStatus(orderId);
+
+            if ("CANCELLED".equals(status)) {
+                log.warn("订单事务状态为 CANCELLED，正常返回不建单, orderId={}, userId={}, voucherId={}",
+                        orderId, userId, voucherId);
+                // 本批边界：不在此清理任何 Redis 证据（原 ZREM 已移除），
+                // 证据清理属后续补偿链路批次的职责
+                return;  // ACK — 已取消，消息不重试
+            }
+
+            if (!"SUCCESS".equals(status)) {
+                // null、空串、未知值、ORDERED：证据不足或状态未定 —— 不建单、不补偿、
+                // 不改写或删除 Redis 证据，抛出可重投异常等待状态明确
+                log.warn("订单事务状态非 SUCCESS（status={}），拒绝建单等待重投, orderId={}, reconsumeTimes={}",
+                        status, orderId, messageExt.getReconsumeTimes());
+                throw new RuntimeException("RETRY:订单事务状态非 SUCCESS（status=" + status + "），orderId=" + orderId);
             }
 
             // 6. 执行 DB 操作（@Transactional 保证原子性）
-            voucherOrderService.createVoucherOrder(voucherOrder);
-            log.info("订单创建成功, orderId={}", orderId);
+            try {
+                voucherOrderService.createVoucherOrder(voucherOrder);
+                log.info("订单创建成功, orderId={}", orderId);
+            } catch (RuntimeException e) {
+                // 不可恢复异常：DUPLICATE（重复下单）/ STOCK（库存不足）
+                String msg = e.getMessage();
+                if (msg != null && (msg.startsWith("DUPLICATE:") || msg.startsWith("STOCK:"))) {
+                    log.warn("不可恢复异常，消息 ACK, orderId={}, reason={}", orderId, msg);
+                    return;  // ACK — 消息不重试
+                }
 
-        } catch (RuntimeException e) {
-            String msg = e.getMessage();
-
-            // 7. 不可恢复异常：DUPLICATE（重复下单）/ STOCK（库存不足）
-            if (msg != null && (msg.startsWith("DUPLICATE:") || msg.startsWith("STOCK:"))) {
-                log.warn("不可恢复异常，消息 ACK, orderId={}, reason={}", orderId, msg);
-                return;  // ACK — 消息不重试
+                // 可恢复异常 → 抛出 → RocketMQ 重新投递
+                log.error("可恢复异常，消息将重试, orderId={}, reconsumeTimes={}",
+                        orderId, messageExt.getReconsumeTimes(), e);
+                throw e;
             }
 
-            // 8. 可恢复异常 → 抛出 → RocketMQ 重新投递
-            log.error("可恢复异常，消息将重试, orderId={}, reconsumeTimes={}",
-                    orderId, messageExt.getReconsumeTimes(), e);
-            throw e;
-
         } finally {
-            // 9. 无论如何释放锁
-            lock.unlock();
+            // 7. 仅在仍持锁时释放；未取得锁/锁已失效均不解锁。
+            //    释放失败只记录日志，不掩盖 try 块中的原处理结果。
+            try {
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
+            } catch (Exception releaseEx) {
+                log.warn("释放分布式锁异常, userId={}, orderId={}", userId, orderId, releaseEx);
+            }
+        }
+    }
+
+    /**
+     * 锁内读取订单事务状态（Redis 读失败必须向外传播，不得吞掉后继续建单）：
+     * 包装为可重投异常并保留 cause —— 既不落入 DUPLICATE/STOCK 分类被误判为 ACK，
+     * 也不在证据缺失时冒充状态可判定。
+     */
+    private String readTxStatus(Long orderId) {
+        String txKey = RedisConstants.SECKILL_TX_KEY + orderId;
+        try {
+            Object statusObj = stringRedisTemplate.opsForHash().get(txKey, "status");
+            return statusObj == null ? null : statusObj.toString();
+        } catch (RuntimeException e) {
+            log.error("读取订单事务状态失败，拒绝建单并抛出可重投异常, orderId={}", orderId, e);
+            throw new RuntimeException("RETRY:读取订单事务状态失败, orderId=" + orderId, e);
         }
     }
 }
