@@ -2,6 +2,8 @@ package com.hmdp.service.impl;
 
 import cn.hutool.json.JSONUtil;
 import com.hmdp.dto.SeckillMessageDTO;
+import com.hmdp.service.ISeckillReconcileService;
+import com.hmdp.utils.ReconcileStates;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.client.producer.LocalTransactionState;
@@ -34,7 +36,9 @@ import static com.hmdp.utils.RedisConstants.SECKILL_USERS_KEY;
  * - "宁可 COMMIT 不可 ROLLBACK"：COMMIT 最多生成一条冗余订单（用户可退）；
  *   ROLLBACK 会导致 Redis 已扣库存但 DB 永无订单（库存泄漏，不可恢复）
  * - "事务流水为唯一真相源"：Lua 原子写入 HSET + ZADD，回查只需 HGET O(1)
- * - "Redis 不可达则返回 UNKNOW"：让 Broker 稍后重试，最多回查 15 次
+ * - "Redis 不可达则返回 UNKNOW"：让 Broker 稍后重试；实际回查次数/间隔由 Broker 决定
+ *   （application.yaml 的 max-check-times 在 rocketmq-spring-boot-starter 2.2.3 中无绑定字段，
+ *   见 docs/seckill-repair-plan.md §1.2；本设计不依赖任何回查上界）
  * <p>
  * 与旧版的区别：
  * - Lua 脚本新增：HSET seckill:tx:{orderId} + ZADD seckill:tx:zset
@@ -49,6 +53,7 @@ import static com.hmdp.utils.RedisConstants.SECKILL_USERS_KEY;
 public class SeckillOrderTransactionListener implements TransactionListener {
 
     private final StringRedisTemplate stringRedisTemplate;
+    private final ISeckillReconcileService seckillReconcileService;
 
     /**
      * 秒杀校验 Lua 脚本（库存校验 + 防重 + 扣库存 + 事务流水 + ZSET 索引）
@@ -154,15 +159,17 @@ public class SeckillOrderTransactionListener implements TransactionListener {
      * - 场景 B：executeLocalTransaction 成功返回 COMMIT，但网络丢包 Broker 没收到 → Broker 回查
      * - 场景 C：JVM 崩溃，executeLocalTransaction 从未执行 → Broker 超时回查
      * <p>
-     * 裁决逻辑（O(1) 查询 seckill:tx:{orderId} Hash）：
-     * - status == "SUCCESS"   → Lua 已原子执行成功 → COMMIT
-     * - status == "CANCELLED" → 已被对账任务补偿回滚 → ROLLBACK
-     * - status == null         → Lua 从未执行（场景C）→ ROLLBACK
-     * <p>
-     * 为什么用 HGET tx key 替代 SISMEMBER users set？
-     * 1. O(1) vs O(log N)：高并发下 users set 可能很大
-     * 2. 直接绑定 orderId：避免跨 voucher 的用户集合混淆
-     * 3. 支持 CANCELLED 状态：与对账任务协同，防并发碰撞
+     * 裁决逻辑（seckill-repair-plan §5.2）：
+     * <ul>
+     *   <li>status == SUCCESS → COMMIT（预扣正面证据）</li>
+     *   <li>status == ORDERED → COMMIT（提示；Consumer 以 DB 核实兜底）</li>
+     *   <li>status == CANCELLED → ROLLBACK（取消事实）</li>
+     *   <li>Hash 缺失/状态未知 → <b>先 ensure-row PENDING 保全 orderId/userId/voucherId</b>，
+     *       成功后 ROLLBACK；登记写入失败 → UNKNOW（不弃投，下轮回查重试保全）</li>
+     *   <li>Redis 异常 → UNKNOW</li>
+     * </ul>
+     * 放弃半消息这一唯一消息载体之前必须先完成持久证据保全；保全后的任务仍可能
+     * 终结于 MANUAL，因此这里不宣称“缺失=可恢复的确定失败”。
      *
      * @param msg 半消息（Broker 存储的原始消息）
      * @return COMMIT_MESSAGE / ROLLBACK_MESSAGE / UNKNOW
@@ -176,35 +183,48 @@ public class SeckillOrderTransactionListener implements TransactionListener {
         }
 
         Long orderId = dto.getOrderId();
+        Long userId = dto.getUserId();
+        Long voucherId = dto.getVoucherId();
         String txKey = SECKILL_TX_KEY + orderId;
 
         log.info("Broker 回查本地事务状态：orderId={}, reconsumeTimes={}",
                 orderId, msg.getReconsumeTimes());
 
         try {
-            // O(1) 查询事务流水状态
             Object statusObj = stringRedisTemplate.opsForHash().get(txKey, "status");
             String status = statusObj != null ? statusObj.toString() : null;
 
             if ("SUCCESS".equals(status)) {
-                // 事务流水存在且状态为 SUCCESS → Lua 已成功执行 → 必须 COMMIT
                 log.info("回查结果：tx status=SUCCESS → COMMIT, orderId={}", orderId);
                 return LocalTransactionState.COMMIT_MESSAGE;
             }
 
+            if ("ORDERED".equals(status)) {
+                log.info("回查结果：tx status=ORDERED（落库提示）→ COMMIT, orderId={}", orderId);
+                return LocalTransactionState.COMMIT_MESSAGE;
+            }
+
             if ("CANCELLED".equals(status)) {
-                // 对账任务已补偿：Redis 库存已恢复，用户防重已移除
-                log.warn("回查结果：tx status=CANCELLED（已被对账补偿）→ ROLLBACK, orderId={}", orderId);
+                log.warn("回查结果：tx status=CANCELLED（已被补偿）→ ROLLBACK, orderId={}", orderId);
                 return LocalTransactionState.ROLLBACK_MESSAGE;
             }
 
-            // status == null 或其他值 → tx key 不存在或异常 → Lua 从未执行
-            log.info("回查结果：tx key 不存在或状态异常(status={}) → ROLLBACK, orderId={}", status, orderId);
+            // Hash 缺失/状态未知：放弃消息前先持久保全三 ID
+            log.warn("回查结果：tx 缺失或状态未知(status={})，先登记保全再 ROLLBACK, orderId={}",
+                    status, orderId);
+            try {
+                seckillReconcileService.ensurePending(orderId, userId, voucherId,
+                        ReconcileStates.SOURCE_TX_CHECK);
+            } catch (RuntimeException e) {
+                // 保全失败：不得弃投，返回 UNKNOW 让 Broker 下次回查继续尝试
+                log.error("回查保全登记失败，返回 UNKNOW（不弃投）, orderId={}, reconsumeTimes={}",
+                        orderId, msg.getReconsumeTimes(), e);
+                return LocalTransactionState.UNKNOW;
+            }
             return LocalTransactionState.ROLLBACK_MESSAGE;
 
         } catch (Exception e) {
             // Redis 不可达（网络分区/Redis 宕机）
-            // 返回 UNKNOW 让 Broker 稍后继续回查（最多 15 次）
             log.error("回查 Redis 异常，返回 UNKNOW 等待下次回查, orderId={}, reconsumeTimes={}",
                     orderId, msg.getReconsumeTimes(), e);
             return LocalTransactionState.UNKNOW;

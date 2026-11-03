@@ -31,15 +31,18 @@ rocketmq:
   name-server: 127.0.0.1:9876
   producer:
     group: seckill-order-producer-group
-    # 半消息最大反查次数（半消息未被确认时，Broker 最多回调 checkLocalTransaction 多少次）
+    # 无效配置（仅保留，不改变运行行为）：rocketmq-spring-boot-starter 2.2.3 的
+    # RocketMQProperties.Producer 没有 maxCheckTimes 绑定字段；实际回查次数/间隔由 Broker 决定。
+    # 见 docs/seckill-repair-plan.md §1.2。
     max-check-times: 15
-    # 发送消息超时时间 ms
+    # 发送消息超时时间 ms（整链超时；超时不能证明 Lua 未执行）
     send-message-timeout: 3000
   consumer:
-    # 消费线程池
+    # 无效配置（仅保留）：2.2.3 不存在 RocketMQProperties.Consumer 绑定类，以下三项整体不生效。
+    # 显式 maxReconsumeTimes 应在 @RocketMQMessageListener 上声明；具体值属 fix-02 待决项，
+    # 本一致性核心批不依赖重试次数上界。
     consume-thread-min: 4
     consume-thread-max: 8
-    # 最大重试次数（触发超过次数后消息进入 DLQ 死信队列）
     max-reconsume-times: 3
 # 压测期间的日志配置（warn + 落文件）见 docs/7.stress_testing_report_v2.md 环境快照；
 # 日常开发用 debug 控制台输出。注意：压测时必须临时调低，debug 同步刷盘会拖垮吞吐。

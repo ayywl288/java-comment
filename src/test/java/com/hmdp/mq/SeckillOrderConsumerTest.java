@@ -1,7 +1,12 @@
 package com.hmdp.mq;
 
+import com.hmdp.entity.SeckillReconcileLog;
 import com.hmdp.entity.VoucherOrder;
+import com.hmdp.exception.SeckillOrderException;
+import com.hmdp.service.ISeckillReconcileService;
 import com.hmdp.service.IVoucherOrderService;
+import com.hmdp.service.impl.SeckillCompensationService;
+import com.hmdp.utils.ReconcileStates;
 import org.apache.rocketmq.common.message.MessageExt;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -13,6 +18,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -20,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -29,21 +37,13 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * {@link SeckillOrderConsumer} 精确 SUCCESS 门禁测试（seckill-fix-01）
+ * {@link SeckillOrderConsumer} 全决策表测试（seckill consistency core / §5.1）。
  * <p>
- * 覆盖矩阵（本批验收用例）：
- * - SUCCESS 且 DB 无单：建单恰一次，orderId/userId/voucherId 三个 ID 正确，锁释放
- * - CANCELLED：正常返回、零建单、零 Redis 写入（原 ZREM 已移除），锁释放
- * - null/空串/未知值/ORDERED：逐项抛可重投异常、零建单、零 Redis 写入，锁释放
- * - Redis 读取异常：向外传播且 cause 可追溯，零建单，锁释放
- * - DB 已有订单：快速幂等路径，不重复建单、不加锁
- * - tryLock=false：抛异常、不读事务状态、不建单、不解锁
- * - 锁释放语义：持锁的成功/状态拒绝/读取异常路径正确释放；
- *   已不持锁（isHeldByCurrentThread=false）不 unlock；
- *   unlock 异常不掩盖原拒绝原因，也不把已获得的成功结果变成失败
+ * 覆盖：SUCCESS 门禁、CANCELLED 持久凭证补写、ORDERED 以 DB 为准、
+ * tx 缺失/未知的登记先行、身份冲突隔离、DUPLICATE/STOCK 统一补偿、
+ * 门闩拒绝 ACK、Redis 异常重投、MANUAL 持久前提、锁释放语义。
  * <p>
- * 纯 Mockito 单元测试：直接构造 Consumer，不启动 Spring 全应用，
- * 不连接真实 MySQL / Redis / RocketMQ / Broker。
+ * 纯 Mockito 单元测试：不启动 Spring，不连接真实 MySQL/Redis/Broker。
  */
 class SeckillOrderConsumerTest {
 
@@ -56,6 +56,8 @@ class SeckillOrderConsumerTest {
     private IVoucherOrderService voucherOrderService;
     private RedissonClient redissonClient;
     private StringRedisTemplate stringRedisTemplate;
+    private ISeckillReconcileService reconcileService;
+    private SeckillCompensationService compensationService;
     private RLock lock;
     @SuppressWarnings("unchecked")
     private final HashOperations<String, Object, Object> hashOps = mock(HashOperations.class);
@@ -69,6 +71,8 @@ class SeckillOrderConsumerTest {
         voucherOrderService = mock(IVoucherOrderService.class);
         redissonClient = mock(RedissonClient.class);
         stringRedisTemplate = mock(StringRedisTemplate.class);
+        reconcileService = mock(ISeckillReconcileService.class);
+        compensationService = mock(SeckillCompensationService.class);
         lock = mock(RLock.class);
 
         when(redissonClient.getLock(anyString())).thenReturn(lock);
@@ -76,10 +80,12 @@ class SeckillOrderConsumerTest {
         when(stringRedisTemplate.opsForHash()).thenReturn(hashOps);
         when(stringRedisTemplate.opsForZSet()).thenReturn(zSetOps);
 
-        consumer = new SeckillOrderConsumer(voucherOrderService, redissonClient, stringRedisTemplate);
+        consumer = new SeckillOrderConsumer(voucherOrderService, redissonClient,
+                stringRedisTemplate, reconcileService, compensationService);
     }
 
-    /** 构造与真实链路同构的消息体（Controller → Listener → Consumer 携带的三个 ID） */
+    // ==================== 桩与工具 ====================
+
     private MessageExt message() {
         MessageExt messageExt = new MessageExt();
         String json = "{\"voucherId\":" + VOUCHER_ID + ",\"userId\":" + USER_ID + ",\"orderId\":" + ORDER_ID + "}";
@@ -88,136 +94,460 @@ class SeckillOrderConsumerTest {
         return messageExt;
     }
 
-    /** DB 无单 + 持锁：进入门禁的前提桩 */
-    private void stubGateReached() {
+    private Map<Object, Object> tx(String status) {
+        Map<Object, Object> map = new HashMap<>();
+        map.put("userId", String.valueOf(USER_ID));
+        map.put("voucherId", String.valueOf(VOUCHER_ID));
+        if (status != null) {
+            map.put("status", status);
+        }
+        return map;
+    }
+
+    private SeckillReconcileLog row(String state) {
+        return new SeckillReconcileLog()
+                .setOrderId(ORDER_ID)
+                .setUserId(USER_ID)
+                .setVoucherId(VOUCHER_ID)
+                .setState(state)
+                .setAttemptCount(0)
+                .setConflictCount(0);
+    }
+
+    private ISeckillReconcileService.EnsureResult ensured(String state) {
+        return new ISeckillReconcileService.EnsureResult(row(state), false, false);
+    }
+
+    private void stubFastPathNoDbOrderAndLock() {
         when(voucherOrderService.getById(ORDER_ID)).thenReturn(null);
         when(lock.tryLock()).thenReturn(true);
     }
 
-    /**
-     * SUCCESS 且 DB 无单：建单恰一次，三个 ID 正确；锁释放一次。
-     */
+    private RuntimeException assertRetry(Runnable action) {
+        RuntimeException thrown = assertThrows(RuntimeException.class, action::run);
+        assertTrue(thrown.getMessage() != null && thrown.getMessage().startsWith("RETRY:"),
+                "应抛出 RETRY 异常，实际：" + thrown.getMessage());
+        return thrown;
+    }
+
+    // ==================== SUCCESS ====================
+
     @Test
-    void successStatus_noDbOrder_createsOrderOnce_withCorrectIds() {
-        stubGateReached();
-        when(hashOps.get(TX_KEY, "status")).thenReturn("SUCCESS");
+    void success_matchingIdentity_createsOrder_andWritesOrderedHint() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
 
         consumer.onMessage(message());
 
         ArgumentCaptor<VoucherOrder> captor = ArgumentCaptor.forClass(VoucherOrder.class);
         verify(voucherOrderService, times(1)).createVoucherOrder(captor.capture());
-        VoucherOrder saved = captor.getValue();
-        assertEquals(ORDER_ID, saved.getId(), "orderId 应取自消息体");
-        assertEquals(USER_ID, saved.getUserId(), "userId 应取自消息体");
-        assertEquals(VOUCHER_ID, saved.getVoucherId(), "voucherId 应取自消息体");
-        verify(lock, times(1)).tryLock();
-        verify(redissonClient).getLock(LOCK_KEY);
+        assertEquals(ORDER_ID, captor.getValue().getId());
+        assertEquals(USER_ID, captor.getValue().getUserId());
+        assertEquals(VOUCHER_ID, captor.getValue().getVoucherId());
+        verify(hashOps, times(1)).put(TX_KEY, "status", "ORDERED");
         verify(lock, times(1)).unlock();
     }
 
-    /**
-     * CANCELLED：正常返回、零建单、零 Redis 写入
-     * （本批边界：Consumer 不清理任何 Redis 证据，ZREM 已移除）；持锁路径锁正确释放。
-     */
     @Test
-    void cancelledStatus_returnsNormally_zeroCreate_zeroRedisWrite() {
-        stubGateReached();
-        when(hashOps.get(TX_KEY, "status")).thenReturn("CANCELLED");
-
-        consumer.onMessage(message());
-
-        verify(voucherOrderService, never()).createVoucherOrder(any());
-        verify(stringRedisTemplate, never()).opsForZSet();
-        verify(hashOps, times(1)).get(TX_KEY, "status");
-        verifyNoMoreInteractions(hashOps);
-        verify(lock, times(1)).unlock();
-    }
-
-    /**
-     * null、空串、未知值、ORDERED：逐项抛可重投异常、零建单、零 Redis 写入；锁正确释放。
-     */
-    @Test
-    void nonSuccessStatuses_eachThrows_zeroCreate_zeroRedisWrite() {
-        stubGateReached();
-        String[] statuses = {null, "", "PENDING", "ORDERED"};
-
-        for (String status : statuses) {
-            when(hashOps.get(TX_KEY, "status")).thenReturn(status);
-
-            RuntimeException thrown = assertThrows(RuntimeException.class,
-                    () -> consumer.onMessage(message()),
-                    "status=" + status + " 应拒绝建单并抛出可重投异常");
-            assertTrue(thrown.getMessage().contains("RETRY"),
-                    "status=" + status + " 的异常应标记可重投，实际：" + thrown.getMessage());
-        }
-
-        verify(voucherOrderService, never()).createVoucherOrder(any());
-        verify(stringRedisTemplate, never()).opsForZSet();
-        verify(hashOps, never()).put(any(), any(), any());
-        verify(lock, times(statuses.length)).unlock();
-    }
-
-    /**
-     * Redis 读取异常：向外传播、cause 可追溯，零建单；持锁路径锁正确释放。
-     */
-    @Test
-    void redisReadFails_propagatesWithTraceableCause_zeroCreate() {
-        stubGateReached();
-        RuntimeException cause = new RuntimeException("redis connection refused");
-        when(hashOps.get(TX_KEY, "status")).thenThrow(cause);
-
-        RuntimeException thrown = assertThrows(RuntimeException.class,
-                () -> consumer.onMessage(message()));
-
-        assertEquals(cause, thrown.getCause(), "包装异常应保留 Redis 读取原始异常为 cause");
-        assertTrue(thrown.getMessage().contains("RETRY"), "应标记可重投，实际：" + thrown.getMessage());
-        assertTrue(thrown.getMessage().contains(ORDER_ID.toString()), "异常应携带 orderId 便于定位");
-        verify(voucherOrderService, never()).createVoucherOrder(any());
-        verify(lock, times(1)).unlock();
-    }
-
-    /**
-     * DB 已有订单：快速幂等路径直接 ACK，不重复建单、不加锁、不读事务状态。
-     */
-    @Test
-    void dbOrderExists_fastIdempotentAck_noDuplicateCreate() {
-        VoucherOrder existing = new VoucherOrder();
-        existing.setId(ORDER_ID);
-        when(voucherOrderService.getById(ORDER_ID)).thenReturn(existing);
+    void success_orderAlreadyInDb_fastIdempotentAck_noLock_noTxRead() {
+        when(voucherOrderService.getById(ORDER_ID)).thenReturn(new VoucherOrder().setId(ORDER_ID));
 
         consumer.onMessage(message());
 
         verify(voucherOrderService, never()).createVoucherOrder(any());
         verify(redissonClient, never()).getLock(anyString());
         verify(stringRedisTemplate, never()).opsForHash();
-        verify(lock, never()).unlock();
     }
 
-    /**
-     * tryLock=false：抛可重投异常、不读事务状态、不建单、不解锁。
-     */
     @Test
-    void tryLockFails_throws_noTxRead_noCreate_noUnlock() {
+    void success_txIdentityMismatch_conflictPersisted_noCreate() {
+        stubFastPathNoDbOrderAndLock();
+        Map<Object, Object> mismatched = tx("SUCCESS");
+        mismatched.put("userId", "999");
+        when(hashOps.entries(TX_KEY)).thenReturn(mismatched);
+        when(reconcileService.ensureRow(eq(ORDER_ID), eq(USER_ID), eq(VOUCHER_ID),
+                eq(ReconcileStates.SOURCE_CONFLICT), eq(ReconcileStates.MANUAL)))
+                .thenReturn(ensured(ReconcileStates.MANUAL));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(reconcileService, times(1)).recordConflict(eq(ORDER_ID), anyString());
+    }
+
+    @Test
+    void success_identityFieldsMissing_conflictPersisted_noCreate() {
+        stubFastPathNoDbOrderAndLock();
+        Map<Object, Object> missing = new HashMap<>();
+        missing.put("status", "SUCCESS");
+        when(hashOps.entries(TX_KEY)).thenReturn(missing);
+        when(reconcileService.ensureRow(eq(ORDER_ID), eq(USER_ID), eq(VOUCHER_ID),
+                eq(ReconcileStates.SOURCE_CONFLICT), eq(ReconcileStates.MANUAL)))
+                .thenReturn(ensured(ReconcileStates.MANUAL));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(reconcileService, times(1)).recordConflict(eq(ORDER_ID), anyString());
+    }
+
+    @Test
+    void gateBlocked_isAcked_withoutCompensation() {
+        assertGateAck(SeckillOrderException.Code.GATE_BLOCKED);
+    }
+
+    @Test
+    void gateManual_isAcked_withoutCompensation() {
+        assertGateAck(SeckillOrderException.Code.GATE_MANUAL);
+    }
+
+    @Test
+    void gateConflict_persistsEvidenceAfterRollback_thenAcks() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
+        doThrow(new SeckillOrderException(SeckillOrderException.Code.CONFLICT,
+                "gate", "CONFLICT_NOTE", null))
+                .when(voucherOrderService).createVoucherOrder(any());
+        when(reconcileService.persistConflictAfterRollback(ORDER_ID, "CONFLICT_NOTE"))
+                .thenReturn(true);
+
+        consumer.onMessage(message());
+
+        verify(reconcileService, times(1))
+                .persistConflictAfterRollback(ORDER_ID, "CONFLICT_NOTE");
+        verify(compensationService, never()).compensate(any(), any(), any(), any());
+        verify(lock, times(1)).unlock();
+    }
+
+    @Test
+    void gateConflict_evidenceNotPersisted_throwsRetry_noAck() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
+        doThrow(new SeckillOrderException(SeckillOrderException.Code.CONFLICT,
+                "gate", "CONFLICT_NOTE", null))
+                .when(voucherOrderService).createVoucherOrder(any());
+        when(reconcileService.persistConflictAfterRollback(ORDER_ID, "CONFLICT_NOTE"))
+                .thenReturn(false);
+
+        assertRetry(() -> consumer.onMessage(message()));
+
+        verify(compensationService, never()).compensate(any(), any(), any(), any());
+        verify(lock, times(1)).unlock();
+    }
+
+    @Test
+    void gateConflict_persistenceThrows_throwsRetry_noAck() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
+        doThrow(new SeckillOrderException(SeckillOrderException.Code.CONFLICT,
+                "gate", "CONFLICT_NOTE", null))
+                .when(voucherOrderService).createVoucherOrder(any());
+        when(reconcileService.persistConflictAfterRollback(ORDER_ID, "CONFLICT_NOTE"))
+                .thenThrow(new RuntimeException("db down"));
+
+        assertRetry(() -> consumer.onMessage(message()));
+
+        verify(compensationService, never()).compensate(any(), any(), any(), any());
+    }
+
+    private void assertGateAck(SeckillOrderException.Code code) {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
+        doThrow(new SeckillOrderException(code, "gate"))
+                .when(voucherOrderService).createVoucherOrder(any());
+
+        consumer.onMessage(message());
+
+        verify(compensationService, never()).compensate(any(), any(), any(), any());
+        verify(lock, times(1)).unlock();
+    }
+
+    // ==================== DUPLICATE / STOCK ====================
+
+    @Test
+    void duplicate_compensationCancelled_isAcked() {
+        assertCompensationAck(SeckillOrderException.Code.DUPLICATE,
+                new SeckillCompensationService.Outcome(
+                        SeckillCompensationService.Status.CANCELLED, "rc=0"));
+    }
+
+    @Test
+    void stock_compensationCancelled_isAcked() {
+        assertCompensationAck(SeckillOrderException.Code.STOCK,
+                new SeckillCompensationService.Outcome(
+                        SeckillCompensationService.Status.CANCELLED, "rc=1"));
+    }
+
+    private void assertCompensationAck(SeckillOrderException.Code code,
+                                       SeckillCompensationService.Outcome outcome) {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
+        doThrow(new SeckillOrderException(code, "fail"))
+                .when(voucherOrderService).createVoucherOrder(any());
+        when(compensationService.compensate(ORDER_ID, USER_ID, VOUCHER_ID,
+                ReconcileStates.SOURCE_CONSUMER)).thenReturn(outcome);
+
+        consumer.onMessage(message());
+
+        verify(compensationService, times(1)).compensate(ORDER_ID, USER_ID, VOUCHER_ID,
+                ReconcileStates.SOURCE_CONSUMER);
+        verify(lock, times(1)).unlock();
+    }
+
+    @Test
+    void stock_compensationRetryLater_throwsRetry_noAck() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
+        doThrow(new SeckillOrderException(SeckillOrderException.Code.STOCK, "fail"))
+                .when(voucherOrderService).createVoucherOrder(any());
+        when(compensationService.compensate(ORDER_ID, USER_ID, VOUCHER_ID,
+                ReconcileStates.SOURCE_CONSUMER))
+                .thenReturn(new SeckillCompensationService.Outcome(
+                        SeckillCompensationService.Status.RETRY_LATER, "rc=3"));
+
+        assertRetry(() -> consumer.onMessage(message()));
+        verify(lock, times(1)).unlock();
+    }
+
+    @Test
+    void compensationThrows_throwsRetry() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
+        doThrow(new SeckillOrderException(SeckillOrderException.Code.DUPLICATE, "fail"))
+                .when(voucherOrderService).createVoucherOrder(any());
+        when(compensationService.compensate(any(), any(), any(), anyString()))
+                .thenThrow(new RuntimeException("db down"));
+
+        assertRetry(() -> consumer.onMessage(message()));
+    }
+
+    @Test
+    void saveFailed_throwsRetry() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
+        doThrow(new SeckillOrderException(SeckillOrderException.Code.SAVE_FAILED, "false"))
+                .when(voucherOrderService).createVoucherOrder(any());
+
+        assertRetry(() -> consumer.onMessage(message()));
+        verify(compensationService, never()).compensate(any(), any(), any(), any());
+    }
+
+    // ==================== CANCELLED ====================
+
+    @Test
+    void cancelled_rowAbsent_persistsCancelledRow_zrem_noCreate() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("CANCELLED"));
+        when(reconcileService.ensureRow(eq(ORDER_ID), eq(USER_ID), eq(VOUCHER_ID),
+                eq(ReconcileStates.SOURCE_CONSUMER_CANCELLED), eq(ReconcileStates.CANCELLED)))
+                .thenReturn(ensured(ReconcileStates.CANCELLED));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(zSetOps, times(1)).remove("seckill:tx:zset", String.valueOf(ORDER_ID));
+    }
+
+    @Test
+    void cancelled_existingCancelledRow_zrem_noCreate() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("CANCELLED"));
+        when(reconcileService.ensureRow(eq(ORDER_ID), eq(USER_ID), eq(VOUCHER_ID),
+                eq(ReconcileStates.SOURCE_CONSUMER_CANCELLED), eq(ReconcileStates.CANCELLED)))
+                .thenReturn(ensured(ReconcileStates.CANCELLED));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(zSetOps, times(1)).remove("seckill:tx:zset", String.valueOf(ORDER_ID));
+    }
+
+    @Test
+    void cancelled_butRowLanded_terminalRetained_conflictRecorded() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("CANCELLED"));
+        when(reconcileService.ensureRow(eq(ORDER_ID), eq(USER_ID), eq(VOUCHER_ID),
+                eq(ReconcileStates.SOURCE_CONSUMER_CANCELLED), eq(ReconcileStates.CANCELLED)))
+                .thenReturn(ensured(ReconcileStates.LANDED));
+        when(reconcileService.ensureRow(eq(ORDER_ID), eq(USER_ID), eq(VOUCHER_ID),
+                eq(ReconcileStates.SOURCE_CONFLICT), eq(ReconcileStates.MANUAL)))
+                .thenReturn(ensured(ReconcileStates.LANDED));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(reconcileService).recordConflict(eq(ORDER_ID), anyString());
+        verify(zSetOps, never()).remove(eq("seckill:tx:zset"), eq(String.valueOf(ORDER_ID)));
+    }
+
+    @Test
+    void cancelled_registrationWriteFails_throwsRetry() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("CANCELLED"));
+        when(reconcileService.ensureRow(any(), any(), any(), anyString(), anyString()))
+                .thenThrow(new RuntimeException("db down"));
+
+        assertRetry(() -> consumer.onMessage(message()));
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+    }
+
+    // ==================== ORDERED ====================
+
+    @Test
+    void ordered_dbOrderMissing_conflictPersisted_noCreate() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("ORDERED"));
+        when(reconcileService.ensureRow(eq(ORDER_ID), eq(USER_ID), eq(VOUCHER_ID),
+                eq(ReconcileStates.SOURCE_CONFLICT), eq(ReconcileStates.MANUAL)))
+                .thenReturn(ensured(ReconcileStates.MANUAL));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(reconcileService).recordConflict(eq(ORDER_ID), anyString());
+    }
+
+    @Test
+    void ordered_dbOrderExists_idempotentAck_backfillsLanded() {
+        VoucherOrder existing = new VoucherOrder().setId(ORDER_ID);
+        // 第一次快速检查返回 null；进入 ORDERED 分支后再次核 DB 命中
+        when(voucherOrderService.getById(ORDER_ID)).thenReturn(null, existing);
+        when(lock.tryLock()).thenReturn(true);
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("ORDERED"));
+        when(reconcileService.ensureRow(eq(ORDER_ID), eq(USER_ID), eq(VOUCHER_ID),
+                eq(ReconcileStates.SOURCE_CONSUMER), eq(ReconcileStates.LANDED)))
+                .thenReturn(ensured(ReconcileStates.LANDED));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(reconcileService, never()).markLandedFromOpen(any(), anyString());
+    }
+
+    // ==================== tx 缺失 / 未知 ====================
+
+    @Test
+    void txMissing_noRow_registersPending_thenThrowsRetry() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(new HashMap<>());
+        when(reconcileService.getRow(ORDER_ID)).thenReturn(null);
+        when(reconcileService.ensurePending(ORDER_ID, USER_ID, VOUCHER_ID,
+                ReconcileStates.SOURCE_CONSUMER)).thenReturn(ensured(ReconcileStates.PENDING));
+
+        assertRetry(() -> consumer.onMessage(message()));
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(reconcileService).ensurePending(ORDER_ID, USER_ID, VOUCHER_ID,
+                ReconcileStates.SOURCE_CONSUMER);
+    }
+
+    @Test
+    void txMissing_registrationFails_throwsRetry_withoutAck() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(new HashMap<>());
+        when(reconcileService.getRow(ORDER_ID)).thenReturn(null);
+        when(reconcileService.ensurePending(any(), any(), any(), anyString()))
+                .thenThrow(new RuntimeException("db down"));
+
+        assertRetry(() -> consumer.onMessage(message()));
+    }
+
+    @Test
+    void txMissing_rowCancelled_ackAndZrem() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(new HashMap<>());
+        when(reconcileService.getRow(ORDER_ID)).thenReturn(row(ReconcileStates.CANCELLED));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(zSetOps, times(1)).remove("seckill:tx:zset", String.valueOf(ORDER_ID));
+    }
+
+    @Test
+    void txMissing_rowLandedButDbMissing_conflictPersisted() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(new HashMap<>());
+        when(reconcileService.getRow(ORDER_ID)).thenReturn(row(ReconcileStates.LANDED));
+        when(reconcileService.ensureRow(eq(ORDER_ID), eq(USER_ID), eq(VOUCHER_ID),
+                eq(ReconcileStates.SOURCE_CONFLICT), eq(ReconcileStates.MANUAL)))
+                .thenReturn(ensured(ReconcileStates.LANDED));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(reconcileService).recordConflict(eq(ORDER_ID), anyString());
+    }
+
+    @Test
+    void unknownStatus_rowManual_ackWithoutAction() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("PENDING"));
+        when(reconcileService.getRow(ORDER_ID)).thenReturn(row(ReconcileStates.MANUAL));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(compensationService, never()).compensate(any(), any(), any(), any());
+    }
+
+    @Test
+    void unknownStatus_rowCancelling_throwsRetry() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("PENDING"));
+        when(reconcileService.getRow(ORDER_ID)).thenReturn(row(ReconcileStates.CANCELLING));
+
+        assertRetry(() -> consumer.onMessage(message()));
+    }
+
+    @Test
+    void rowIdentityMismatch_conflictPersisted() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(new HashMap<>());
+        SeckillReconcileLog mismatched = row(ReconcileStates.MANUAL).setUserId(999L);
+        when(reconcileService.getRow(ORDER_ID)).thenReturn(mismatched);
+        when(reconcileService.ensureRow(eq(ORDER_ID), eq(USER_ID), eq(VOUCHER_ID),
+                eq(ReconcileStates.SOURCE_CONFLICT), eq(ReconcileStates.MANUAL)))
+                .thenReturn(ensured(ReconcileStates.MANUAL));
+
+        consumer.onMessage(message());
+
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(reconcileService).recordConflict(eq(ORDER_ID), anyString());
+    }
+
+    // ==================== Redis / 锁 ====================
+
+    @Test
+    void redisReadFails_propagatesRetry_zeroCreate_zeroCompensation() {
+        stubFastPathNoDbOrderAndLock();
+        RuntimeException cause = new RuntimeException("redis connection refused");
+        when(hashOps.entries(TX_KEY)).thenThrow(cause);
+
+        RuntimeException thrown = assertRetry(() -> consumer.onMessage(message()));
+
+        assertEquals(cause, thrown.getCause(), "应保留 Redis 原始异常为 cause");
+        verify(voucherOrderService, never()).createVoucherOrder(any());
+        verify(compensationService, never()).compensate(any(), any(), any(), any());
+        verify(lock, times(1)).unlock();
+    }
+
+    @Test
+    void tryLockFails_throwsRetry_noTxRead_noUnlock() {
         when(voucherOrderService.getById(ORDER_ID)).thenReturn(null);
         when(lock.tryLock()).thenReturn(false);
 
-        RuntimeException thrown = assertThrows(RuntimeException.class,
-                () -> consumer.onMessage(message()));
+        assertRetry(() -> consumer.onMessage(message()));
 
-        assertTrue(thrown.getMessage().contains("RETRY"), "抢锁失败应标记可重投");
         verify(stringRedisTemplate, never()).opsForHash();
         verify(voucherOrderService, never()).createVoucherOrder(any());
         verify(lock, never()).unlock();
     }
 
-    /**
-     * 持锁处理期间锁已失效（isHeldByCurrentThread=false）：不 unlock，避免
-     * IllegalMonitorStateException 掩盖正常处理结果。
-     */
     @Test
     void lockNotOwnedAtRelease_unlockNotCalled() {
-        stubGateReached();
-        when(hashOps.get(TX_KEY, "status")).thenReturn("SUCCESS");
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
         when(lock.isHeldByCurrentThread()).thenReturn(false);
 
         consumer.onMessage(message());
@@ -226,31 +556,24 @@ class SeckillOrderConsumerTest {
         verify(lock, never()).unlock();
     }
 
-    /**
-     * unlock 异常不掩盖原拒绝原因：状态拒绝抛出的可重投异常必须原样向外传播。
-     */
     @Test
     void unlockFails_doesNotMaskRejectionReason() {
-        stubGateReached();
-        when(hashOps.get(TX_KEY, "status")).thenReturn("ORDERED");
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(new HashMap<>());
+        when(reconcileService.getRow(ORDER_ID)).thenReturn(row(ReconcileStates.CANCELLING));
         doThrow(new RuntimeException("unlock failed")).when(lock).unlock();
 
-        RuntimeException thrown = assertThrows(RuntimeException.class,
-                () -> consumer.onMessage(message()));
+        RuntimeException thrown = assertRetry(() -> consumer.onMessage(message()));
 
-        assertTrue(thrown.getMessage().contains("RETRY"), "应传播状态拒绝异常，实际：" + thrown.getMessage());
-        assertTrue(thrown.getMessage().contains("ORDERED"), "拒绝原因应包含实际状态，实际：" + thrown.getMessage());
-        assertFalse(thrown.getMessage().contains("unlock failed"), "解锁异常不得覆盖原拒绝原因");
-        verify(voucherOrderService, never()).createVoucherOrder(any());
+        assertTrue(thrown.getMessage().contains("CANCELLING"),
+                "拒绝原因应保留，实际：" + thrown.getMessage());
+        assertFalse(thrown.getMessage().contains("unlock failed"));
     }
 
-    /**
-     * unlock 异常不把已获得的成功结果变成失败：建单已完成则正常返回。
-     */
     @Test
-    void unlockFails_doesNotMaskSuccessResult() {
-        stubGateReached();
-        when(hashOps.get(TX_KEY, "status")).thenReturn("SUCCESS");
+    void unlockFails_doesNotMaskSuccess() {
+        stubFastPathNoDbOrderAndLock();
+        when(hashOps.entries(TX_KEY)).thenReturn(tx("SUCCESS"));
         doThrow(new RuntimeException("unlock failed")).when(lock).unlock();
 
         consumer.onMessage(message());

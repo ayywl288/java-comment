@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * {@code seckill_compensate_v2.lua} 补偿契约冻结测试（seckill-fix-02）。
+ * {@code seckill_compensate.lua} 补偿契约冻结测试（生产脚本）。
  * <p>
  * 覆盖矩阵：
  * - 首次成功：库存恰 +1、用户成员移除、CANCELLED/TTL 正确、本单索引删除
@@ -48,7 +48,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  */
 class SeckillCompensateLuaTest {
 
-    private static final String SCRIPT_RESOURCE = "/seckill_compensate_v2.lua";
+    private static final String SCRIPT_RESOURCE = "/seckill_compensate.lua";
 
     private static final String VOUCHER_ID = "10";
     private static final String USER_ID = "20";
